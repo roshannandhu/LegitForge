@@ -149,8 +149,11 @@ test('website backend contracts on real Miniflare D1', async (t) => {
       assert.equal(await readSession(token, secret, now + SESSION_HOURS * 3600_000), null);
       assert.equal(await readSession(token, 'different-secret', now + 1), null);
       await db.prepare('INSERT INTO admin_emails(email,added_by) VALUES (?,?)').bind('admin@example.invalid', 'owner').run();
-      assert.equal(await authorizedSession(db, token, secret, [], now + 1), 'admin@example.invalid');
+      assert.equal(await authorizedSession(db, token, secret, [], now + 1), null, 'a legacy admin_emails row grants nothing');
       await db.exec('DELETE FROM admin_emails;');
+      await db.prepare("INSERT INTO team_members (id, slug, name, role, id_code, bio, google_email, google_sub, google_linked_at) VALUES ('t-admin', 'admin', 'Admin', 'Team', 'LF-777', 'Bio', ?, 'sub-1', ?)").bind('admin@example.invalid', new Date(now).toISOString()).run();
+      assert.equal(await authorizedSession(db, token, secret, [], now + 1), 'admin@example.invalid');
+      await db.exec("DELETE FROM team_members WHERE id = 't-admin';");
       assert.equal(await authorizedSession(db, token, secret, [], now + 1), null);
       assert.equal(await authorizedSession(db, token, secret, ['admin@example.invalid'], now + 1), 'admin@example.invalid');
       await db.prepare('UPDATE admin_security SET sessions_after=? WHERE id=1').bind(now).run();

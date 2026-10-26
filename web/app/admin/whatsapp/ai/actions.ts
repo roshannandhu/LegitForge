@@ -1,6 +1,7 @@
 'use server';
 
 import { requireAdmin } from '@/lib/admin/auth';
+import { auditAdmin } from '@/lib/admin/audit';
 import { adminDb } from '@/lib/admin/db';
 import { getEnv } from '@/lib/cf';
 import { revalidatePath } from 'next/cache';
@@ -21,7 +22,7 @@ import { testAiKeyConnection, normalizeAiModel } from '@/lib/ai/adapters';
 const str = (f: FormData, k: string, max = 200) => String(f.get(k) ?? '').trim().slice(0, max);
 
 export async function addAiKeyAction(_: FormState, f: FormData): Promise<FormState> {
-  await requireAdmin();
+  const who = await requireAdmin();
   const db = await adminDb();
   const provider = str(f, 'provider') as AiProvider;
   const name = str(f, 'name', 80);
@@ -52,6 +53,7 @@ export async function addAiKeyAction(_: FormState, f: FormData): Promise<FormSta
       },
       masterSecret
     );
+    await auditAdmin(who, 'ai_key_added', provider, { provider, name });         // never the key
     revalidatePath('/admin/whatsapp/ai');
     return { ok: `AI Key "${name}" created and securely encrypted.` };
   } catch (err: unknown) {
@@ -61,16 +63,18 @@ export async function addAiKeyAction(_: FormState, f: FormData): Promise<FormSta
 }
 
 export async function toggleAiKeyAction(id: string, active: boolean) {
-  await requireAdmin();
+  const who = await requireAdmin();
   const db = await adminDb();
   await toggleAiKey(db, id, active);
+  await auditAdmin(who, 'ai_key_toggled', id, { active });
   revalidatePath('/admin/whatsapp/ai');
 }
 
 export async function deleteAiKeyAction(id: string) {
-  await requireAdmin();
+  const who = await requireAdmin();
   const db = await adminDb();
   await deleteAiKey(db, id);
+  await auditAdmin(who, 'ai_key_deleted', id);
   revalidatePath('/admin/whatsapp/ai');
 }
 

@@ -53,7 +53,7 @@ export function fakeSupabase(now: () => number) {
       case 'lte': return v != null && cmp(v, val) <= 0;
       case 'gte': return v != null && cmp(v, val) >= 0;
       case 'in': return v != null && split(val.replace(/^\(|\)$/g, '')).includes(String(v));
-      case 'like': return v != null && (val.endsWith('*') ? String(v).startsWith(val.slice(0, -1)) : String(v) === val);   // prefixes only
+      case 'like': return v != null && new RegExp(`^${val.split(/[*%]/).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 's').test(String(v));   // * or % anywhere (a leading one too); _ stays literal
       case 'cs': { const want = JSON.parse(val) as unknown[]; return Array.isArray(v) && want.every((x) => v.includes(x)); }
       default: throw new Error(`fake PostgREST: unsupported operator ${op}`);
     }
@@ -270,7 +270,7 @@ export function installFakes(sb: ReturnType<typeof fakeSupabase>) {
       if (b.status === 'read') { reads.push(b.message_id); return Response.json({ success: true }); }
       const outs = toBaileys(b);                                                      // what the gateway sends on WhatsApp Web
       const s: Sent = { id: `gw.out.${++n}`, to: b.to ?? b.recipient, type: outs.map((o) => o.kind).join('+'),
-        body: outs.map((o) => (o.kind === 'text' ? o.text : o.name)).join('\n---\n'), ids: outs.flatMap((o) => (o.kind === 'poll' ? o.options.map((x) => x.id) : [])) };
+        body: outs.map((o) => (o.kind === 'text' ? o.text : o.kind === 'poll' ? o.name : '[audio]')).join('\n---\n'), ids: outs.flatMap((o) => (o.kind === 'poll' ? o.options.map((x) => x.id) : [])) };
       sent.push(s);
       Object.assign(s, { outs, raw: b });
       return Response.json({ messages: [{ id: s.id }] });

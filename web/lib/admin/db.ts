@@ -241,7 +241,10 @@ export interface MemberRow {
   id: string; slug: string; name: string; role: string; id_code: string; bio: string; skills: string; tools: string;
   photo_key: string | null; card_version: number; linkedin_url: string | null; github_url: string | null;
   website_url: string | null; favorite_project_id: string | null; is_published: number; sort_order: number; initials: string | null;
-  building: string | null; whatsapp: string | null;
+  building: string | null; whatsapp: string | null; is_active?: number;
+  /** WhatsApp ownership (migration 0026): set once the person sent the code from that phone. */
+  /** Website Admin sign-in (migration 0027): the Google account; `google_sub` is bound by the first sign-in. */
+  google_email?: string | null; google_sub?: string | null; google_linked_at?: string | null;
 }
 
 export async function listMembers() {
@@ -264,9 +267,17 @@ export async function importMembers(people: { slug: string; idCode: string; name
     link(p, 'LinkedIn'), link(p, 'GitHub'), link(p, 'Website'), p.initials, i)));
 }
 
-export async function updateMember(id: string, v: Pick<MemberRow, 'slug' | 'name' | 'role' | 'id_code' | 'bio' | 'skills' | 'tools' |
-  'linkedin_url' | 'github_url' | 'website_url' | 'favorite_project_id' | 'initials' | 'building'> & { whatsapp?: string | null }) {
-  await (await adminDb()).prepare(
+export type MemberInput = Pick<MemberRow, 'slug' | 'name' | 'role' | 'id_code' | 'bio' | 'skills' | 'tools' |
+  'linkedin_url' | 'github_url' | 'website_url' | 'favorite_project_id' | 'initials' | 'building'> & { whatsapp?: string | null };
+
+export async function updateMember(id: string, v: MemberInput) {
+  await saveMemberRow(await adminDb(), id, v);
+}
+
+/** Saves a member's details. The WhatsApp number saved here IS the person's staff identity on WhatsApp (lib/staff-verification.ts): a new number
+ *  takes effect at once and the old one stops being staff. */
+export async function saveMemberRow(db: D1Database, id: string, v: MemberInput) {
+  await db.prepare(
     `UPDATE team_members SET slug = ?, name = ?, role = ?, id_code = ?, bio = ?, skills = ?, tools = ?, linkedin_url = ?,
        github_url = ?, website_url = ?, favorite_project_id = ?, initials = ?, building = ?, whatsapp = ? WHERE id = ?`,
   ).bind(v.slug, v.name, v.role, v.id_code, v.bio, v.skills, v.tools, v.linkedin_url, v.github_url, v.website_url,
@@ -286,6 +297,24 @@ export async function memberPhoneTaken(whatsapp: string, exceptId?: string) {
 
 export async function setMemberPublished(id: string, published: boolean) {
   await (await adminDb()).prepare('UPDATE team_members SET is_published = ? WHERE id = ?').bind(published ? 1 : 0, id).run();
+}
+
+export async function setMemberActive(id: string, active: boolean) {
+  const db = await adminDb();
+  await setMemberActiveRow(db, id, active).catch(async () => {
+    try {
+      await db.exec('ALTER TABLE team_members ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;');
+    } catch {}
+    await setMemberActiveRow(db, id, active);
+  });
+}
+
+/** Deactivating ends access and clears the bound Google account in one write. The number and the Google email stay, so reactivating only
+ *  switches the row back on: the person signs in with Google again (the first sign-in binds the account anew), and WhatsApp staff access
+ *  follows the Team row (active + number) at once. Nothing from before the deactivation comes back for the website. */
+export async function setMemberActiveRow(db: D1Database, id: string, active: boolean) {
+  await db.batch([db.prepare(active ? 'UPDATE team_members SET is_active = 1 WHERE id = ?'
+    : 'UPDATE team_members SET is_active = 0, google_sub = NULL, google_linked_at = NULL WHERE id = ?').bind(id)]);
 }
 
 /** "Regenerate ID card": a new card_version changes the photo URL, so every card redraws. */
@@ -331,13 +360,30 @@ export async function moveMember(id: string, dir: -1 | 1) {
 
 /** Returns the photo key, to delete from R2. Their project credits go with them (ON DELETE CASCADE). */
 export async function deleteMember(id: string) {
-  const db = await adminDb();
-  const row = await db.prepare('SELECT photo_key FROM team_members WHERE id = ?').bind(id).first<{ photo_key: string | null }>();
+  return removeMember(await adminDb(), id);
+}
+
+/** The member goes with what their number held in the bot: the team_permissions role and the bot_team alert seat. */
+export async function removeMember(db: D1Database, id: string) {
+  const row = await db.prepare('SELECT photo_key, whatsapp FROM team_members WHERE id = ?').bind(id).first<{ photo_key: string | null; whatsapp: string | null }>();
+  const phone = (row?.whatsapp ?? '').replace(/\D/g, '');
   await db.batch([
     db.prepare('DELETE FROM member_projects WHERE member_id = ?').bind(id),
+    ...(phone ? [
+      db.prepare("DELETE FROM team_permissions WHERE REPLACE(whatsapp, '+', '') = ?").bind(phone),
+      db.prepare("DELETE FROM bot_team WHERE REPLACE(whatsapp, '+', '') = ?").bind(phone),
+    ] : []),
     db.prepare('DELETE FROM team_members WHERE id = ?').bind(id),
   ]);
   return row?.photo_key ?? null;
+}
+
+/** A new number takes over the old number's team_permissions role; the old number keeps nothing (a number that already has a role keeps it). */
+export async function moveMemberPermission(db: D1Database, from: string, to: string) {
+  await db.batch([
+    db.prepare("UPDATE OR IGNORE team_permissions SET whatsapp = ? WHERE REPLACE(whatsapp, '+', '') = ?").bind(to, from),
+    db.prepare("DELETE FROM team_permissions WHERE REPLACE(whatsapp, '+', '') = ?").bind(from),
+  ]);
 }
 
 export async function projectTitles() {
@@ -359,16 +405,12 @@ export async function renameCredits(from: string, to: string | null) {
 }
 
 /* ------------------------------------------------------------------ access */
+/** Legacy (migration 0006): these rows no longer grant sign-in; the Access page lists them for deletion only. */
 export interface AdminEmailRow { email: string; added_by: string; added_at: string }
 
 export async function listAdminEmails() {
   const db = await adminDb();
   return (await db.prepare('SELECT email, added_by, added_at FROM admin_emails ORDER BY added_at, email').all<AdminEmailRow>()).results;
-}
-
-export async function addAdminEmail(email: string, by: string) {
-  const db = await adminDb();
-  await db.prepare('INSERT INTO admin_emails (email, added_by) VALUES (?, ?) ON CONFLICT (email) DO NOTHING').bind(email, by).run();
 }
 
 export async function removeAdminEmail(email: string) {
@@ -384,7 +426,7 @@ export async function listSignIns(limit = 20) {
   return (await db.prepare('SELECT email, at FROM admin_sign_ins ORDER BY at DESC LIMIT ?').bind(limit).all<SignInRow>()).results;
 }
 
-/** Refuse every session issued until now (lib/admin/auth.ts adminIdentity). */
+/** Refuse every session issued until now (lib/admin/session.ts authorizedSession). */
 export async function signOutEverywhere() {
   const db = await adminDb();
   await db.prepare('UPDATE admin_security SET sessions_after = ? WHERE id = 1').bind(Date.now()).run();
@@ -413,3 +455,26 @@ export async function saveGithubApp(r: Omit<GithubAppRow, 'connected_at'>) {
          key_enc = excluded.key_enc, connected_by = excluded.connected_by, connected_at = excluded.connected_at`,
   ).bind(r.app_id, r.slug, r.owner, r.key_enc, r.connected_by).run();
 }
+
+/* ------------------------------------------------------------------ service packages & sessions (V2) */
+export interface ServicePackageRow {
+  id: string; service_key: string; name: string; tier: string; description: string;
+  min_price: number; max_price: number; currency: string; is_published: number;
+  approval_status: string; approved_by: string; version: number; updated_at: string;
+}
+
+export async function listServicePackagesAdmin() {
+  const db = await adminDb();
+  return (await db.prepare('SELECT * FROM service_packages ORDER BY min_price ASC').all<ServicePackageRow>().catch(() => ({ results: [] }))).results;
+}
+
+export interface ConversationSessionRow {
+  wa_id: string; role: string; current_lang: string; current_goal: string | null;
+  active_project_id: string | null; last_intent: string | null; updated_at: string;
+}
+
+export async function listConversationSessionsAdmin(limit = 20) {
+  const db = await adminDb();
+  return (await db.prepare('SELECT wa_id, role, current_lang, current_goal, active_project_id, last_intent, updated_at FROM conversation_sessions ORDER BY updated_at DESC LIMIT ?').bind(limit).all<ConversationSessionRow>().catch(() => ({ results: [] }))).results;
+}
+

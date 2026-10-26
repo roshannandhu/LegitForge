@@ -11,16 +11,19 @@ export { SESSION_HOURS, signSession, readSession } from './session';
  *
  *  /admin/sign-in shows Google's button; Google hands the browser a signed ID token, and
  *  POST /api/admin/session checks it (Google's keys, our client ID, a verified email, the nonce
- *  we issued) before it sets a signed session cookie, for an allowed email only. Every admin
- *  page, Server Action and route checks that cookie AND the allow-list again, so removing an
- *  email in Admin → Access ends that person's access on their next click.
+ *  we issued) before it sets a signed session cookie, for an admitted account only. Every admin
+ *  page, Server Action and route checks that cookie AND the roster again (session.ts), so
+ *  deactivating or deleting a person in Admin → Team ends their access on their next click.
  *
- *  Allowed: the owners in the ADMIN_EMAILS secret (comma-separated; they can't be removed from
- *  the admin) plus the emails added in Admin → Access (D1 admin_emails). Nobody when both are
- *  empty. The session key is the ADMIN_SESSION_KEY secret (random; scripts/cf-setup.mjs).
+ *  Admitted (team-access.ts): the people in Admin → Team, by their Google account (an active
+ *  team_members row with that google_email; the first sign-in binds the account's id), all with
+ *  the same access. BREAK-GLASS: the emails in the ADMIN_EMAILS secret (comma-separated), for
+ *  first enrollment and lockout recovery, audited on every sign-in, no extra powers. D1
+ *  admin_emails grants nothing any more. The session key is the ADMIN_SESSION_KEY secret
+ *  (random; scripts/cf-setup.mjs).
  *
  *  Each Google token signs in once only (D1 admin_sign_ins, also the sign-in log), and "Sign out
- *  everywhere" (D1 admin_security) ends every session at once. Only owners manage Access.
+ *  everywhere" (D1 admin_security) ends every session at once. Every admin can use Access.
  *
  *  Local development: ADMIN_DEV_BYPASS=1 in .dev.vars, only under `next dev` and only on
  *  localhost or 127.0.0.1, so it can never pass on a real domain or in a production build. */
@@ -50,14 +53,14 @@ async function googleKey(kid: string) {
   return find();
 }
 
-/** The verified email in a Google ID token issued to OUR client for THIS nonce, else null. */
-export async function verifyGoogleIdToken(token: string, nonce: string | undefined): Promise<string | null> {
+/** The verified email and the account's stable id (sub) in a Google ID token issued to OUR client for THIS nonce, else null. */
+export async function verifyGoogleIdToken(token: string, nonce: string | undefined): Promise<{ email: string; sub: string } | null> {
   if (!nonce) return null;
   try {
     const [h, p, s] = token.split('.');
     const header = JSON.parse(dec.decode(unb64u(h))) as { alg?: string; kid?: string };
     const c = JSON.parse(dec.decode(unb64u(p))) as {
-      iss?: string; aud?: string; exp?: number; nbf?: number; iat?: number; email?: string; email_verified?: boolean; nonce?: string;
+      iss?: string; aud?: string; exp?: number; nbf?: number; iat?: number; sub?: string; email?: string; email_verified?: boolean; nonce?: string;
     };
     if (header.alg !== 'RS256' || !header.kid) return null;
     const jwk = await googleKey(header.kid);
@@ -67,29 +70,17 @@ export async function verifyGoogleIdToken(token: string, nonce: string | undefin
     const now = Date.now() / 1000;
     if (c.aud !== GOOGLE_CLIENT_ID || (c.iss !== 'https://accounts.google.com' && c.iss !== 'accounts.google.com')) return null;
     if (typeof c.exp !== 'number' || c.exp < now || (c.nbf ?? 0) > now + 60 || (c.iat ?? 0) > now + 60) return null;
-    if (c.email_verified !== true || typeof c.email !== 'string' || c.nonce !== nonce) return null;
-    return c.email.toLowerCase();
+    if (c.email_verified !== true || typeof c.email !== 'string' || c.nonce !== nonce || typeof c.sub !== 'string' || !c.sub) return null;
+    return { email: c.email.toLowerCase(), sub: c.sub };
   } catch {
     return null;
   }
 }
 
-/** The owners (ADMIN_EMAILS secret): always allowed, never removable in the admin. */
-export async function ownerEmails() {
+/** The break-glass emails (ADMIN_EMAILS secret): always admitted, audited on every sign-in, no extra powers. */
+export async function breakGlassEmails() {
   const env = await getEnv();
   return (env?.ADMIN_EMAILS || process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
-}
-
-/** Only owners may change who can sign in (Admin → Access). The dev bypass counts as one. */
-export async function isOwner(email: string) {
-  return (process.env.NODE_ENV === 'development' && email === DEV_ADMIN) || (await ownerEmails()).includes(email);
-}
-
-/** An owner, or an email added in Admin → Access. */
-export async function isAllowed(email: string) {
-  if ((await ownerEmails()).includes(email)) return true;
-  const db = (await getEnv())?.DB;
-  return !!(db && (await db.prepare('SELECT 1 FROM admin_emails WHERE email = ?').bind(email).first()));
 }
 
 /** The admin's email, or null. For route handlers: answer 403 on null. */
@@ -104,7 +95,7 @@ export const adminIdentity = cache(async (): Promise<string | null> => {
   }
 
   if (!env?.DB) return null;
-  return authorizedSession(env.DB, (await cookies()).get(SESSION_COOKIE)?.value, env.ADMIN_SESSION_KEY, await ownerEmails());
+  return authorizedSession(env.DB, (await cookies()).get(SESSION_COOKIE)?.value, env.ADMIN_SESSION_KEY, await breakGlassEmails());
 });
 
 /** For pages and Server Actions: anyone not signed in goes to the Google sign-in page. */

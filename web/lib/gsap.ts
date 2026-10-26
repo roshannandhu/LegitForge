@@ -25,8 +25,9 @@ const whenIdleAfterLoad = () => new Promise<void>((resolve) => {
   if (document.readyState === 'complete') idle(); else addEventListener('load', idle, { once: true });
 });
 
+// NEXT_RUNTIME is a build-time constant on the server, so the Worker bundle leaves GSAP out (~43 KiB gzip); same guard as team.tsx.
 export function loadGsap(): Promise<Gs> {
-  return (loading ??= whenIdleAfterLoad().then(() => Promise.all([import('gsap'), import('gsap/ScrollTrigger')])).then(([{ gsap }, { ScrollTrigger }]) => {
+  return (loading ??= whenIdleAfterLoad().then(() => (!process.env.NEXT_RUNTIME ? Promise.all([import('gsap'), import('gsap/ScrollTrigger')]) : Promise.reject(new Error('GSAP is browser-only')))).then(([{ gsap }, { ScrollTrigger }]) => {
     gsap.registerPlugin(ScrollTrigger);
     // phones: the address bar sliding away while scrolling resizes the viewport; re-measuring
     // every trigger each time is a classic mobile stutter, and nothing here depends on it

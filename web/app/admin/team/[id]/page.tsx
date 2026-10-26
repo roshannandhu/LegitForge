@@ -1,7 +1,8 @@
 import { requireAdmin } from '@/lib/admin/auth';
 import { notFound } from 'next/navigation';
 import { getMember, projectTitles } from '@/lib/admin/db';
-import { deleteMemberAction, regenerateCardAction, removeMemberPhotoAction, saveMemberAction } from '../../actions';
+import { teamFromDb } from '@/lib/team';
+import { deleteMemberAction, regenerateCardAction, removeMemberPhotoAction, saveMemberAction, saveMemberGoogleAction, unlinkMemberGoogleAction } from '../../actions';
 import { ActionButton, ActionForm, Submit } from '../../ui';
 import { ImageManager } from '../../projects/[id]/image-manager';
 
@@ -13,6 +14,7 @@ export default async function EditMember({ params }: { params: Promise<{ id: str
   const m = await getMember(id);
   if (!m) notFound();
   const projects = await projectTitles();
+  const path = ((await teamFromDb(true)) ?? []).find((t) => t.slug === m.slug)?.path ?? `/team/${m.slug}`;
 
   return (
     <>
@@ -20,7 +22,7 @@ export default async function EditMember({ params }: { params: Promise<{ id: str
       <h1 className="type-h2">{m.name}</h1>
       <div className="admin-actions admin-lead">
         <span className="pill">{m.id_code} · card v{m.card_version}</span>
-        <a className="btn btn-ghost btn-sm" href={`/team/${m.slug}`} target="_blank" rel="noopener">Open portfolio</a>
+        <a className="btn btn-ghost btn-sm" href={path} target="_blank" rel="noopener">Open portfolio</a>
         <ActionButton action={regenerateCardAction.bind(null, id)}>Regenerate ID card</ActionButton>
       </div>
 
@@ -41,6 +43,10 @@ export default async function EditMember({ params }: { params: Promise<{ id: str
 
       <section className="admin-section" aria-labelledby="details-h">
         <h2 id="details-h" className="type-h3">Details</h2>
+        <p className="muted" style={{ fontSize: '13px', margin: '0 0 12px 0' }}>
+          <strong>WhatsApp access:</strong> this number gives access to the WhatsApp assistant, team commands and alerts only after the person verifies it (below).
+          Changing the number removes that access until the new number is verified.
+        </p>
         {!m.whatsapp && (
           <div className="admin-note" role="alert">
             <strong>WhatsApp phone number required:</strong> {m.name} does not have a WhatsApp number assigned. Team enquiry alerts and lead notifications cannot be routed to them until a valid international number is saved.
@@ -50,7 +56,10 @@ export default async function EditMember({ params }: { params: Promise<{ id: str
           <div className="admin-grid">
             <label className="field"><span>Name</span><input name="name" defaultValue={m.name} required maxLength={80} /></label>
             <label className="field"><span>Role</span><input name="role" defaultValue={m.role} required maxLength={80} placeholder="Design and front end" /></label>
-            <label className="field"><span>WhatsApp Phone Number — Required <small>(digits with country code, e.g. +919876543210)</small></span>
+            <label className="field">
+              <span>
+                WhatsApp Phone Number — Required <small>(digits with country code, e.g. +919876543210)</small>
+              </span>
               <input name="whatsapp" defaultValue={m.whatsapp ? `+${m.whatsapp}` : ''} required type="tel" placeholder="+919876543210" pattern="[\+]?[0-9]{10,15}" />
             </label>
             <label className="field"><span>Slug <small>(/team/…)</small></span><input name="slug" defaultValue={m.slug} required pattern="[a-z0-9]+(-[a-z0-9]+)*" /></label>
@@ -71,6 +80,21 @@ export default async function EditMember({ params }: { params: Promise<{ id: str
           <label className="field"><span>Bio <small>(60–120 words, first person)</small></span><textarea name="bio" defaultValue={m.bio} required maxLength={1200} rows={6} /></label>
           <div><Submit>Save</Submit></div>
         </ActionForm>
+      </section>
+      <section className="admin-section" aria-labelledby="google-h">
+        <h2 id="google-h" className="type-h3">Google account for Website Admin</h2>
+        <p className="admin-lead">
+          {m.google_email
+            ? (m.google_sub ? `Linked ${m.google_linked_at?.slice(0, 10)}: ${m.google_email} is the only account that signs in as ${m.name}.` : 'Pending first sign-in: the first sign-in with this account links it.')
+            : 'None: this person cannot sign in to the Website Admin.'}
+          {' '}Every signed-in admin has the same access. Deactivating or deleting the person, or changing this account, ends it on their next click.
+        </p>
+        <ActionForm action={saveMemberGoogleAction.bind(null, id)} className="admin-form is-row">
+          <label className="field"><span>Google account email <small>(exactly as the account signs in)</small></span>
+            <input name="google_email" type="email" defaultValue={m.google_email ?? ''} maxLength={254} autoComplete="off" spellCheck={false} placeholder="name@gmail.com" /></label>
+          <Submit>Save</Submit>
+        </ActionForm>
+        {m.google_email && <ActionButton action={unlinkMemberGoogleAction.bind(null, id)}>Unlink</ActionButton>}
       </section>
 
       <section className="admin-section" aria-labelledby="danger-h">

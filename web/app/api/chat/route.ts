@@ -1,9 +1,11 @@
 import { getEnv } from '@/lib/cf';
+import { admitChatMessage } from '@/lib/server/chat-rate';
 
 /** The website chat bubble (components/chat) → the bot (bot/admin.ts BotAdmin.fetch through the
  *  BOT service binding): one origin, so the bot's own address stays off the site and no CORS or
- *  CSP exception is needed. The bot applies the limits; this only passes the visitor's address on
- *  and reads at most 4 KB (with or without a Content-Length). */
+ *  CSP exception is needed. The bot limits each chat; this limits an address's messages an hour
+ *  (lib/server/chat-rate.ts), passes the address on and reads at most 4 KB (with or without a
+ *  Content-Length). */
 export const dynamic = 'force-dynamic';
 
 const MAX = 4000;
@@ -29,10 +31,16 @@ async function capped(req: Request): Promise<string | null> {
 }
 
 async function forward(req: Request) {
-  const bot = ((await getEnv()) as unknown as { BOT?: { fetch(r: Request): Promise<Response> } } | null)?.BOT;
-  if (!bot) return Response.json({ error: 'unavailable' }, { status: 503, headers: { 'cache-control': 'no-store' } });
+  const env = await getEnv();
+  const bot = (env as unknown as { BOT?: { fetch(r: Request): Promise<Response> } } | null)?.BOT;
+  if (!env || !bot) return Response.json({ error: 'unavailable' }, { status: 503, headers: { 'cache-control': 'no-store' } });
   const body = req.method === 'POST' ? await capped(req) : undefined;
   if (body === null) return tooBig();
+  if (req.method === 'POST') {                                  // messages only: polling is cheap and never reaches the AI
+    const ok = env.DB && env.HASH_SALT ? await admitChatMessage(env.DB, env.HASH_SALT, req.headers.get('cf-connecting-ip') ?? 'unknown').catch(() => null) : null;
+    if (ok === null) return Response.json({ error: 'unavailable' }, { status: 503, headers: { 'cache-control': 'no-store' } });
+    if (!ok) return Response.json({ error: 'rate-limited', retryAfter: 3600 }, { status: 429, headers: { 'cache-control': 'no-store', 'retry-after': '3600' } });
+  }
   return bot.fetch(new Request(`https://bot/chat${new URL(req.url).search}`, {
     method: req.method, body,
     headers: { 'content-type': 'application/json', 'cf-connecting-ip': req.headers.get('cf-connecting-ip') ?? '' },

@@ -8,7 +8,7 @@ export const SITE = {
   name: 'Legit Forge',
   /** Set at build time by the deploy workflow (scripts/cf-setup.mjs): the real domain once the
    *  SITE_URL repo variable exists, else the Pages address. */
-  url: process.env.NEXT_PUBLIC_SITE_URL || 'https://legitforge.example',
+  url: process.env.NEXT_PUBLIC_SITE_URL || 'https://legitforge.pages.dev',
   /** Must stay true — it is printed as a promise (§18.6). */
   replyWithin: '2 hours',
   projectsAtATime: '',                        // e.g. '3'; empty = the sentence is left out

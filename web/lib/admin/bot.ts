@@ -28,6 +28,14 @@ export interface Insights {
   answers: { approved: number; pending: number; rejected: number };
 }
 export interface FeedLine { at: string; who: ChatLine['who']; code: string | null; name: string | null; leadId: string | null; body: string }
+export interface DevSession { status: 'on' | 'off'; activated_at: string; expires_at: string; activated_by: string; stopped_at?: string; stopped_by?: string }
+export interface DevTask { id: string; type: string; query?: string; status: string; created_at: string; requested_by: string; result?: string | null; error?: string | null }
+export interface DevBridgeInfo {
+  session: DevSession | null;
+  recentTasks: DevTask[];
+  runnerHeartbeat: { at: string; hostname?: string; status?: string } | null;
+  runnerOnline: boolean;
+}
 export interface Monitor {
   transport: 'cloud' | 'baileys';
   link: WhatsAppLink;
@@ -56,6 +64,9 @@ interface BotRpc {
   setLang(leadId: string, lang: string): Promise<Done>;
   whatsapp(): Promise<WhatsAppLink>;
   whatsappAdmin(action: 'pair' | 'logout', phone?: string): Promise<{ ok: true; code?: string } | { error: string }>;
+  devBridge(): Promise<DevBridgeInfo>;
+  setDeveloperMode(action: 'on' | 'off', by: string): Promise<{ ok: true; status: 'on' | 'off' } | { error: string }>;
+  deleteLead(leadId: string): Promise<Done>;
 }
 
 /** The bot's reply languages (bot/text.ts LANGS, restated: lib/ never imports bot/). */

@@ -68,6 +68,13 @@ test('validateEndpointUrl enforces strict SSRF protections on custom AI endpoint
   assert.equal(validateEndpointUrl('http://172.16.0.1/v1').ok, false);
   assert.equal(validateEndpointUrl('https://172.31.255.255/v1').ok, false);
 
+  // Disallowed: IPv6 literals (URL.hostname keeps the brackets): loopback, unique-local, link-local,
+  // unspecified and IPv4-mapped private addresses
+  for (const host of ['[::1]', '[::]', '[fd00::5]', '[fc00::1]', '[fe80::1]', '[febf::1]', '[::ffff:127.0.0.1]',
+    '[::ffff:10.0.0.1]', '[::ffff:192.168.1.1]', '[::ffff:172.16.0.1]', '[::ffff:169.254.169.254]', '[::ffff:0.0.0.0]']) {
+    assert.equal(validateEndpointUrl(`https://${host}/v1`).ok, false, host);
+  }
+
   // Disallowed: Plain HTTP
   assert.equal(validateEndpointUrl('http://api.openai.com/v1').ok, false);
 
@@ -81,6 +88,10 @@ test('validateEndpointUrl enforces strict SSRF protections on custom AI endpoint
   assert.equal(validateEndpointUrl('https://api.deepseek.com/v1').ok, true);
   assert.equal(validateEndpointUrl('https://api.groq.com/openai/v1').ok, true);
   assert.equal(validateEndpointUrl('https://my-legit-cluster.hf.space/v1').ok, true);
+  // Allowed: public IPv6 and a public IPv4-mapped address
+  assert.equal(validateEndpointUrl('https://[2606:4700:4700::1111]/v1').ok, true);
+  assert.equal(validateEndpointUrl('https://[::ffff:8.8.8.8]/v1').ok, true);
+  assert.equal(validateEndpointUrl('https://[2001:4860:4860::8888]/v1').ok, true);
 });
 
 test('PROVIDER_PRESETS defaults cover all requested providers with verified models', () => {
@@ -91,9 +102,9 @@ test('PROVIDER_PRESETS defaults cover all requested providers with verified mode
   assert.ok(providers.includes('deepseek'));
   assert.ok(providers.includes('custom'));
 
-  assert.equal(PROVIDER_PRESETS.groq.defaultModel, 'llama-3.3-70b-versatile');
-  assert.equal(PROVIDER_PRESETS.gemini.defaultModel, 'gemini-3.5-flash');
-  assert.equal(PROVIDER_PRESETS.openrouter.defaultModel, 'meta-llama/llama-3.3-70b-instruct:free');
+  assert.equal(PROVIDER_PRESETS.groq.defaultModel, 'openai/gpt-oss-20b');
+  assert.equal(PROVIDER_PRESETS.gemini.defaultModel, 'gemini-3.5-flash-lite');
+  assert.equal(PROVIDER_PRESETS.openrouter.defaultModel, 'meta-llama/llama-3.3-70b-instruct');
 });
 
 test('normalizeAiModel maps retired Gemini model identifiers to active production equivalents', () => {
@@ -104,7 +115,10 @@ test('normalizeAiModel maps retired Gemini model identifiers to active productio
   assert.equal(normalizeAiModel('gemini', 'gemini-2.5-flash-lite'), 'gemini-3.5-flash-lite');
   assert.equal(normalizeAiModel('gemini', 'gemini-1.5-pro'), 'gemini-3.8-flash');
   assert.equal(normalizeAiModel('gemini', 'gemini-3.5-flash'), 'gemini-3.5-flash');
-  assert.equal(normalizeAiModel('groq', 'llama-3.3-70b-versatile'), 'llama-3.3-70b-versatile');
+  assert.equal(normalizeAiModel('groq', 'llama-3.3-70b-versatile'), 'openai/gpt-oss-20b');
+  assert.equal(normalizeAiModel('groq', 'openai/gpt-oss-20b'), 'openai/gpt-oss-20b');
+  assert.equal(normalizeAiModel('openrouter', 'meta-llama/llama-3.3-70b-instruct:free'), 'meta-llama/llama-3.3-70b-instruct');
+  assert.equal(normalizeAiModel('openrouter', 'google/gemini-2.0-flash-exp:free'), 'nvidia/nemotron-3.5-lightning:free');
 });
 
 test('classifyAiHttpStatus accurately maps HTTP error statuses to operational categories', () => {

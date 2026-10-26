@@ -1,6 +1,6 @@
 import { requireAdmin } from '@/lib/admin/auth';
 import { bot, type Answer } from '@/lib/admin/bot';
-import { ActionForm, Submit } from '../../ui';
+import { ActionForm, ConfirmSubmit, Submit } from '../../ui';
 import { archiveAnswerAction, saveAnswerAction, setAnswerAction } from '../actions';
 
 function AnswerForm({ a }: { a?: Answer }) {
@@ -76,7 +76,7 @@ export default async function AdminAnswers({ searchParams }: { searchParams: Pro
                           <Submit className={`btn btn-sm ${a.status === 'pending' ? 'btn-primary' : 'btn-ghost'}`} pending="…">{a.status === 'approved' ? 'Switch off' : 'Use it'}</Submit>
                         </ActionForm>
                         <ActionForm action={archiveAnswerAction.bind(null, a.id)}>
-                          <Submit className="btn btn-ghost btn-sm" pending="…">Archive</Submit>
+                          <ConfirmSubmit className="btn btn-ghost btn-sm" message="Archive this answer? The bot stops using it, and it cannot be brought back from here.">Archive</ConfirmSubmit>
                         </ActionForm>
                       </div>
                     )}

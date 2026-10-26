@@ -1,23 +1,21 @@
-import { isOwner, requireAdmin } from '@/lib/admin/auth';
+import { requireAdmin } from '@/lib/admin/auth';
 import { readCompany } from '@/lib/company';
 import { COMPANY_DEFAULTS, SOCIALS } from '@/lib/site';
 import { saveCompanyAction } from '../actions';
 import { ActionForm, Submit } from '../ui';
 
-/** Admin → Company: the details every page prints (lib/company.ts). Owners edit, other admins
- *  read: the WhatsApp number is where every customer chat goes. */
+/** Admin → Company: the details every page prints (lib/company.ts). Every admin edits; saving is audited
+ *  (the WhatsApp number is where every customer chat goes). */
 export default async function AdminCompany() {
-  const who = await requireAdmin();                // each page checks too: a layout can be skipped
-  const [owner, saved] = await Promise.all([isOwner(who), readCompany()]);
-  const c = saved ?? COMPANY_DEFAULTS;
+  await requireAdmin();                            // each page checks too: a layout can be skipped
+  const c = (await readCompany()) ?? COMPANY_DEFAULTS;
   return (
     <>
       <h1 className="type-h2">Company</h1>
       <p className="admin-lead">What the site prints about the company: in the footer, on the contact and legal pages and for search engines. Switch anything off to hide it. Saving updates every page on its next visit.</p>
-      {!owner && <p className="admin-note">Only the owners can change these details.</p>}
 
       <ActionForm action={saveCompanyAction} className="admin-form admin-co">
-        <fieldset className="admin-fieldset" disabled={!owner}>
+        <fieldset className="admin-fieldset">
           <legend>Contact</legend>
           <div className="social-row">
             <label className="field"><span>Email</span>
@@ -31,7 +29,7 @@ export default async function AdminCompany() {
             <input name="whatsappText" defaultValue={c.whatsappText} maxLength={200} /></label>
         </fieldset>
 
-        <fieldset className="admin-fieldset" disabled={!owner}>
+        <fieldset className="admin-fieldset">
           <legend>Social links</legend>
           {SOCIALS.map((s) => (
             <div key={s.key} className="social-row">
@@ -42,7 +40,7 @@ export default async function AdminCompany() {
           ))}
         </fieldset>
 
-        <fieldset className="admin-fieldset" disabled={!owner}>
+        <fieldset className="admin-fieldset">
           <legend>Business details</legend>
           <p className="muted">Optional: empty ones are hidden on the site.</p>
           <div className="admin-grid">
@@ -53,7 +51,7 @@ export default async function AdminCompany() {
           </div>
         </fieldset>
 
-        {owner && <div><Submit>Save company details</Submit></div>}
+        <div><Submit>Save company details</Submit></div>
       </ActionForm>
     </>
   );

@@ -8,7 +8,7 @@ interface __BaseEnv_CloudflareEnv {
 	BROWSER: BrowserRun;
 	IMAGES: ImagesBinding;
 	ASSETS: Fetcher;
-	SITE_URL: "https://legitforge.example";
+	SITE_URL: "https://legitforge.pages.dev";
 	HASH_SALT: string;
 	N8N_LEAD_WEBHOOK_URL: string;
 	N8N_SHARED_KEY: string;

@@ -59,4 +59,6 @@ test('a website chat cannot book a time the bot would never offer', () => {
   assert.equal(offerable(Date.parse('2026-10-20T05:37:00Z'), now), false, 'off the half hour');
   assert.equal(offerable(Date.parse('2027-10-20T05:30:00Z'), now), false, 'a year ahead');
   assert.equal(offerable(Infinity, now), false);
+  assert.equal(offerable(Date.parse('2026-10-19T03:30:00Z'), now), false, 'past working-hour buttons expire');
+  assert.equal(offerable(Date.parse('2026-10-19T05:00:00Z'), now), false, 'two-hour notice is required');
 });

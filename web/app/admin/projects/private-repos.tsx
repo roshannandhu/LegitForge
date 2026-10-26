@@ -1,13 +1,11 @@
-import { isOwner } from '@/lib/admin/auth';
 import { connectForm, githubAccess } from '@/lib/admin/github-app';
 import { CopyLink } from './github-add';
 
-/** Admin → Projects → Private repos (lib/admin/github-app.ts): an owner connects GitHub once; then
+/** Admin → Projects → Private repos (lib/admin/github-app.ts): an admin connects GitHub once; then
  *  each team member approves their repos with the link, and "Add from GitHub" can read them. */
 export async function PrivateRepos({ who }: { who: string }) {
-  const [owner, access] = await Promise.all([isOwner(who), githubAccess().catch(() => null)]);
-  const form = !access && owner ? await connectForm(who).catch(() => null) : null;
-  if (!access && !owner) return null;              // nothing a team member can do here
+  const access = await githubAccess().catch(() => null);
+  const form = !access ? await connectForm(who).catch(() => null) : null;
   return (
     <section className="admin-section" aria-labelledby="gh-private-h">
       <h2 id="gh-private-h" className="type-h3">Private repos</h2>
@@ -38,7 +36,7 @@ export async function PrivateRepos({ who }: { who: string }) {
           </form>
         </>
       ) : (
-        <p className="admin-intro">Private repos aren’t connected yet. An owner can connect GitHub here.</p>
+        <p className="admin-intro">Private repos aren’t connected yet. Connecting GitHub needs the GitHub App settings to be reachable; try again in a moment.</p>
       )}
     </section>
   );

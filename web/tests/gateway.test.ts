@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addressOf, chosen, isPersonChat, jidOf, labels, pollVote, toBaileys, toCloudMessage, tunnelUrl, webhookBody, type InMsg } from '../gateway/convert';
-import { rest, supabaseAuth, supabasePolls, type Kit } from '../gateway/store';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { addressOf, chosen, isBacklog, isPersonChat, jidOf, labels, pollVote, toBaileys, toCloudMessage, tunnelUrl, webhookBody, type InMsg } from '../gateway/convert';
+import { drainUndelivered, queueUndelivered, rest, supabaseAuth, supabasePolls, type Kit } from '../gateway/store';
 import { inbound } from '../bot/worker';
 import { LANGS, LANG_PROMPT, SERVICES, TEXT } from '../bot/text';
 
@@ -148,4 +151,41 @@ test('the gateway keeps its WhatsApp Web login and polls in Supabase: a restart 
   await again.clear();
   assert.deepEqual([...rows.keys()], ['poll:P1'], 'logging out forgets the login only');
   assert.ok(keys.every((k) => k === 'sb-key'), 'every request carries the secret key');
+});
+
+test('a message the bot could not take is kept in data/undelivered.jsonl and replayed oldest-first; only what still fails stays', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lf-undelivered-'));
+  const file = join(dir, 'undelivered.jsonl');
+  try {
+    assert.equal(await drainUndelivered(dir, async () => true), 0, 'no queue yet: nothing to do');
+    for (const n of [1, 2, 3]) await queueUndelivered(dir, JSON.stringify({ n }));
+    assert.equal(readFileSync(file, 'utf8'), '{"n":1}\n{"n":2}\n{"n":3}\n', 'one JSON body per line');
+
+    const order: string[] = [];
+    await drainUndelivered(dir, async (b) => { order.push(b); if (b === '{"n":3}') throw new Error('network'); return b !== '{"n":2}'; });
+    assert.deepEqual(order, ['{"n":1}', '{"n":2}', '{"n":3}'], 'oldest first');
+    assert.equal(readFileSync(file, 'utf8'), '{"n":2}\n{"n":3}\n', 'delivered ones leave; a refusal or a thrown error stays');
+
+    await queueUndelivered(dir, '{"n":4}');
+    await drainUndelivered(dir, async (b) => { if (b === '{"n":2}') await queueUndelivered(dir, '{"n":5}'); return b === '{"n":2}'; });
+    assert.equal(readFileSync(file, 'utf8'), '{"n":3}\n{"n":4}\n{"n":5}\n', 'a message queued during a replay is not lost');
+
+    await drainUndelivered(dir, async () => true);
+    assert.equal(readFileSync(file, 'utf8'), '', 'the bot is back: all delivered');
+
+    writeFileSync(file, Array.from({ length: 499 }, (_, i) => `{"i":${i}}\n`).join(''));
+    for (const i of [499, 500, 501]) await queueUndelivered(dir, JSON.stringify({ i }));
+    const kept = readFileSync(file, 'utf8').trim().split('\n');
+    assert.deepEqual([kept.length, kept[0], kept.at(-1)], [500, '{"i":2}', '{"i":501}'], 'capped at 500: the oldest drop');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an outage backlog is told apart from live mail by age, and is off unless set', () => {
+  const now = Date.parse('2026-10-26T12:00:00Z'), sec = (minAgo: number) => Math.floor((now - minAgo * 60_000) / 1000);
+  assert.equal(isBacklog(sec(3 * 24 * 60), now, 10), true, 'three days old');
+  assert.equal(isBacklog(sec(11), now, 10), true, 'just over the limit');
+  assert.equal(isBacklog(sec(1), now, 10), false, 'live');
+  assert.equal(isBacklog(sec(3 * 24 * 60), now, 0), false, 'off when 0');
+  assert.equal(isBacklog(null, now, 10), false, 'no timestamp is never old');
+  assert.equal(isBacklog({ toNumber: () => sec(60) }, now, 10), true, 'long-number timestamps');
 });

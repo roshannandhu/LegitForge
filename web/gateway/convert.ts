@@ -39,12 +39,21 @@ export const jidOf = (to: string) => (/^\d+$/.test(to) ? `${to}@s.whatsapp.net` 
 const seconds = (t: InMsg['messageTimestamp']) =>
   String(typeof t === 'object' && t ? t.toNumber() : Number(t) || Math.floor(Date.now() / 1000));
 
+/** True for a message WhatsApp delivered long after it was sent (the backlog after the gateway was offline): older than `maxMinutes` at `now`.
+ *  0 or unset = off. A message without a usable timestamp is never treated as old. */
+export function isBacklog(t: InMsg['messageTimestamp'], now: number, maxMinutes: number): boolean {
+  if (!(maxMinutes > 0)) return false;
+  const sent = typeof t === 'object' && t ? t.toNumber() : Number(t);
+  return Number.isFinite(sent) && sent > 0 && now - sent * 1000 > maxMinutes * 60_000;
+}
+
 /** The message itself, out of WhatsApp's wrappers (disappearing, view once, a captioned document). */
 export function unwrap(m: Record<string, any> | null | undefined): Record<string, any> | null {
   let x = m ?? null;
   for (let i = 0; x && i < 4; i++) {
     const inner = x.ephemeralMessage?.message ?? x.viewOnceMessage?.message ?? x.viewOnceMessageV2?.message
-      ?? x.viewOnceMessageV2Extension?.message ?? x.documentWithCaptionMessage?.message;
+      ?? x.viewOnceMessageV2Extension?.message ?? x.documentWithCaptionMessage?.message
+      ?? x.deviceSentMessage?.message ?? x.botInvokeMessage?.message;
     if (!inner) break;
     x = inner;
   }
@@ -60,8 +69,16 @@ export function toCloudMessage(m: InMsg, from: string): Record<string, unknown> 
   if (!x || !id) return null;
   if (x.protocolMessage || x.pollUpdateMessage || (x.senderKeyDistributionMessage && Object.keys(x).length === 1)) return null;
   const base: Record<string, unknown> = { from, id, timestamp: seconds(m.messageTimestamp) };
-  const ctx = (x.extendedTextMessage ?? x.imageMessage ?? x.videoMessage ?? x.documentMessage ?? x.audioMessage)?.contextInfo?.stanzaId;
-  if (ctx) base.context = { id: ctx };                                       // a swipe-reply: the team answers alerts this way
+  const contextInfo = (x.extendedTextMessage ?? x.imageMessage ?? x.videoMessage ?? x.documentMessage ?? x.audioMessage)?.contextInfo;
+  const ctx = contextInfo?.stanzaId;
+  if (ctx) {
+    let quotedText: string | undefined;
+    if (contextInfo?.quotedMessage) {
+      const qm = unwrap(contextInfo.quotedMessage);
+      quotedText = qm?.conversation ?? qm?.extendedTextMessage?.text ?? qm?.pollCreationMessage?.name ?? qm?.pollCreationMessageV3?.name ?? qm?.imageMessage?.caption ?? qm?.documentMessage?.caption;
+    }
+    base.context = { id: ctx, ...(quotedText ? { quoted_text: quotedText } : {}) };
+  }
   const text = x.conversation ?? x.extendedTextMessage?.text;
   if (typeof text === 'string') return { ...base, type: 'text', text: { body: text } };
   if (x.imageMessage) return { ...base, type: 'image', image: { id, mime_type: x.imageMessage.mimetype, ...(x.imageMessage.caption ? { caption: x.imageMessage.caption } : {}) } };
@@ -105,13 +122,34 @@ export function webhookBody(phoneNumberId: string, from: string, name: string | 
   };
 }
 
-export type Out = { kind: 'text'; text: string } | { kind: 'poll'; name: string; options: Option[] };
+export type Out = { kind: 'text'; text: string } | { kind: 'poll'; name: string; options: Option[] } | { kind: 'audio'; url?: string; buffer?: ArrayBuffer | string; ptt?: boolean; mimetype?: string } | { kind: 'document'; url?: string; buffer?: ArrayBuffer | string; filename: string; caption?: string; mimetype?: string };
 
 /** What the bot asked to send (the Cloud API payload) → what Baileys sends: text as text; a list or
  *  buttons as a poll (the question first as its own message when it is longer than a poll's
  *  question, or has a footer); a template as plain text (WhatsApp Web has no 24-hour window). */
 export function toBaileys(payload: Record<string, any>): Out[] {
   if (payload.type === 'text') return [{ kind: 'text', text: String(payload.text?.body ?? '') }];
+  if (payload.type === 'audio') {
+    const audio = payload.audio ?? {};
+    return [{
+      kind: 'audio',
+      url: audio.link ?? audio.url ?? undefined,
+      buffer: audio.data ?? audio.buffer ?? undefined,
+      ptt: audio.ptt !== false,
+      mimetype: audio.mimetype || 'audio/ogg; codecs=opus',
+    }];
+  }
+  if (payload.type === 'document') {
+    const doc = payload.document ?? {};
+    return [{
+      kind: 'document',
+      url: doc.link ?? doc.url ?? undefined,
+      buffer: doc.data ?? doc.buffer ?? undefined,
+      filename: doc.filename || 'quotation.pdf',
+      caption: doc.caption || undefined,
+      mimetype: doc.mimetype || 'application/pdf',
+    }];
+  }
   if (payload.type === 'template') {
     const params = (payload.template?.components?.[0]?.parameters ?? []).map((p: { text: string }) => p.text).filter(Boolean);
     return params.length ? [{ kind: 'text', text: params.join('\n\n') }] : [];

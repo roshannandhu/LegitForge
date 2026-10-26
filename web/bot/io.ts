@@ -7,6 +7,7 @@ import { metaSend, shown } from './channels';
 import { decryptApiKey } from '../lib/ai/crypto';
 import type { AiKeyRecord } from '../lib/ai/types';
 import { executeAiCompletion } from '../lib/ai/adapters';
+import { studioDigits } from '../lib/staff-verification';
 
 export interface Env {
   DB: D1Database;
@@ -18,8 +19,10 @@ export interface Env {
   AI_ENCRYPTION_KEY?: string;
   WA_VERIFY_TOKEN: string;
   WA_PHONE_NUMBER_ID: string;
-  /** Team members' WhatsApp numbers (digits, e.g. 919876543210), comma-separated. */
-  TEAM_WHATSAPP: string;
+  /** Ignored. WhatsApp staff are the active members of Admin → Team (D1 team_members); no env list grants access. */
+  TEAM_WHATSAPP?: string;
+  /** Ignored, like TEAM_WHATSAPP. */
+  OWNER_WHATSAPP?: string;
   SUPABASE_URL: string;
   SUPABASE_SECRET_KEY: string;
   GROQ_API_KEY?: string;
@@ -54,6 +57,8 @@ export interface Env {
   FB_PAGE_ID?: string;
   IG_ACCOUNT_ID?: string;
   GRAPH_VERSION?: string;
+  /** Voice reply mode for customer voice notes: 'text' (default) | 'voice' | 'auto'. */
+  VOICE_REPLY_MODE?: VoiceReplyMode;
   /** Days after the first client during which every AI answer is a draft for the team (default 14; 0 = off). */
   TRAINING_DAYS?: string;
   SITE_URL?: string;
@@ -69,13 +74,21 @@ export interface Env {
     ai?: { key: string; used: number; extra: number };
     refused?: boolean;
     phrases?: { lang: string; phrase: string; meaning: string }[];
+    /** The authorized staff (dev-bridge resolveOwnerPhones): active, verified Admin → Team members, never the studio's own number. */
+    ownerPhones?: string[];
+    ownerPhonesCachedAt?: number;
   };
 }
 
 /** One more outside call for this invocation's budget. */
 export const count = (env: Env) => { if (env.run) env.run.calls++; };
-/** Room for `n` more calls (and time) in this invocation? */
-export const room = (env: Env, n: number) => !env.run || (env.run.calls + n <= 48 && Date.now() - env.run.t0 < 18_000);
+/** The studio's WhatsApp number in digits as saved in Admin → Company (D1 `company`), '' when none is stored. */
+export async function companyWhatsapp(env: Env): Promise<string> {
+  count(env);
+  return env.DB ? studioDigits(env.DB) : '';
+}
+/** Room for n more calls: new work stops at 48 calls (Workers Free allows 50) or 18 s (of its 30). */
+export const room = (env: Env, n: number) => !env.run || (((env.run.calls ?? 0) + n <= 48) && (Date.now() - (env.run.t0 ?? Date.now()) < 18_000));
 
 /** Now (tests move it). */
 export const clock = { now: () => Date.now() };
@@ -86,21 +99,36 @@ const graph = (env: Env) => `https://graph.facebook.com/${env.GRAPH_VERSION || '
 /** WhatsApp through the WhatsApp Web (Baileys) gateway instead of Meta's Cloud API (web/gateway). */
 export const viaGateway = (env: Env) => env.WA_TRANSPORT === 'baileys';
 /** Where the gateway is: the BAILEYS_URL secret, else the address it registered itself (POST
- *  /gateway, worker.ts hello: on Render, or the laptop's fresh tunnel), re-read once a minute. */
-let registered: { url: string | null; at: number } | null = null;
-export async function gatewayBase(env: Env): Promise<string | null> {
-  if (env.BAILEYS_URL) return env.BAILEYS_URL.replace(/\/+$/, '');
+ *  /gateway, worker.ts hello: on Render, or the laptop's fresh tunnel), re-read once a minute.
+ *  It re-registers every 10 minutes: one that has not for 30 is a dead tunnel or a stopped
+ *  service, so it counts as offline (no call is made) unless `anyway` (the cron's ping, which
+ *  also wakes a sleeping Render service). */
+let registered: { url: string | null; seen: number | null; at: number } | null = null;
+const STALE = 30 * 60_000;
+async function registeredGateway(env: Env) {
   if (!registered || clock.now() - registered.at > 60_000) {
-    const row = await env.DB?.prepare("SELECT value FROM bot_settings WHERE key = 'gateway_url'").first<{ value: string }>().catch(() => null);
-    registered = { url: row?.value || null, at: clock.now() };
+    const rows = (await env.DB?.prepare("SELECT key, value FROM bot_settings WHERE key IN ('gateway_url', 'gateway_seen')").all<{ key: string; value: string }>().catch(() => null))?.results ?? [];
+    const v = (k: string) => rows.find((r) => r.key === k)?.value;
+    registered = { url: v('gateway_url') || null, seen: Date.parse(v('gateway_seen') ?? '') || null, at: clock.now() };   // no check-in on record: trusted
   }
-  return registered.url;
+  return registered;
+}
+/** Minutes since a registered gateway last checked in, when that is too long ago to trust its address (else null). */
+export async function gatewayStale(env: Env): Promise<number | null> {
+  if (env.BAILEYS_URL) return null;
+  const g = await registeredGateway(env);
+  return g.url && g.seen && clock.now() - g.seen > STALE ? Math.round((clock.now() - g.seen) / 60_000) : null;
+}
+export async function gatewayBase(env: Env, anyway = false): Promise<string | null> {
+  if (env.BAILEYS_URL) return env.BAILEYS_URL.replace(/\/+$/, '');
+  const g = await registeredGateway(env);
+  return g.url && (anyway || (await gatewayStale(env)) === null) ? g.url : null;
 }
 /** After the gateway registers a new address (and between tests). */
 export const forgetGateway = () => { registered = null; };
 async function gatewayUrl(env: Env, path: string) {
   const base = await gatewayBase(env);
-  if (!base) throw new Error('the gateway has not registered its address yet');
+  if (!base) throw new Error('the gateway is offline: it has not registered its address, or not lately');
   return `${base}${path}`;
 }
 /** `sha256=<hex>`, the gateway checks it as the bot checks Meta's (same secret both ways). */
@@ -129,14 +157,33 @@ export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 
 
 /* ---------------------------------------------------------------------------- Supabase */
 
+/** Format PostgREST headers compatible with legacy JWTs and modern opaque Secret API keys.
+ *  - Legacy service-role keys are signed 3-part JWTs (starting with eyJ... and containing 2 periods).
+ *    They are accepted in both `apikey` and `authorization: Bearer <jwt>`.
+ *  - Modern Supabase Secret API keys (e.g., prefixed sb_secret_ or sbp_ or any non-JWT string)
+ *    must be passed strictly in `apikey`. They must NEVER be sent in `authorization: Bearer`
+ *    because Kong / Supabase Auth will fail JWT parsing and return 401 Unauthorized (Invalid JWT).
+ */
+export function sbAuthHeaders(key: string): Record<string, string> {
+  const trimmed = (key || '').trim();
+  if (!trimmed) return {};
+  const isJwt = trimmed.startsWith('eyJ') && trimmed.split('.').length === 3;
+  const headers: Record<string, string> = { apikey: trimmed };
+  if (isJwt) {
+    headers.authorization = `Bearer ${trimmed}`;
+  }
+  return headers;
+}
+
 /** One PostgREST call. `prefer` defaults to returning the touched rows. Throws on HTTP errors:
  *  the caller decides (the webhook answers 500 so Meta retries). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function sb<T = any>(env: Env, method: string, path: string, body?: unknown, prefer = 'return=representation'): Promise<T[]> {
   count(env);
+  const auth = sbAuthHeaders(env.SUPABASE_SECRET_KEY);
   const r = await fetch(`${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/${path}`, {
     method,
-    headers: { apikey: env.SUPABASE_SECRET_KEY, authorization: `Bearer ${env.SUPABASE_SECRET_KEY}`, accept: 'application/json', 'content-type': 'application/json', prefer },
+    headers: { ...auth, accept: 'application/json', 'content-type': 'application/json', prefer },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT),
   });
@@ -149,8 +196,9 @@ export const q = encodeURIComponent;
 /** How many rows match (PostgREST's exact count, not capped by its 1,000-row page). */
 export async function sbCount(env: Env, path: string): Promise<number> {
   count(env);
+  const auth = sbAuthHeaders(env.SUPABASE_SECRET_KEY);
   const r = await fetch(`${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/${path}${path.includes('?') ? '&' : '?'}select=*&limit=1`, {
-    headers: { apikey: env.SUPABASE_SECRET_KEY, authorization: `Bearer ${env.SUPABASE_SECRET_KEY}`, prefer: 'count=exact' }, signal: AbortSignal.timeout(TIMEOUT),
+    headers: { ...auth, prefer: 'count=exact' }, signal: AbortSignal.timeout(TIMEOUT),
   });
   if (!r.ok) throw Object.assign(new Error(`supabase count ${path.split('?')[0]}: ${r.status}`), { status: r.status });
   return Number(r.headers.get('content-range')?.split('/')[1]) || 0;
@@ -173,16 +221,16 @@ async function wa(env: Env, { to, ...payload }: { to: string } & Record<string, 
   try {
     // a phone number goes in `to`; a business-scoped user id (clients with a username) or a WhatsApp Web LID in `recipient`
     const r = await waPost(env, JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', ...(/^\d+$/.test(to) ? { to } : { recipient: to }), ...payload }));
-    if (env.run) env.run.refused = !r.ok;                     // refused, not merely slow: orNumbered may send the numbers
+    if (env.run) env.run.refused = r.status >= 400 && r.status < 500;   // WhatsApp refused this payload: orNumbered may send the numbers (a 5xx, 530 or timeout would fail again)
     if (!r.ok) { console.error('[wa] send refused', r.status, (await r.text()).slice(0, 300)); return null; }
     const id = ((await r.json()) as { messages?: { id: string }[] }).messages?.[0]?.id ?? null;
     if (id) env.run?.out?.push({ wamid: id, to, at: clock.now(), ...shown(payload) });
     return id;
-  } catch (e) { console.error('[wa] send failed', String(e).slice(0, 200)); return null; }
+  } catch (e) { if (env.run) env.run.refused = false; console.error('[wa] send failed', String(e).slice(0, 200)); return null; }
 }
 
-export const sendText = (env: Env, to: string, body: string) =>
-  wa(env, { to, type: 'text', text: { body: clip(body, 4096), preview_url: false } });
+export const sendText = (env: Env, to: string, body: string, idempotency_key?: string) =>
+  wa(env, { to, type: 'text', text: { body: clip(body, 4096), preview_url: false }, ...(idempotency_key ? { idempotency_key } : {}) });
 /** A team member's reply on Messenger or Instagram after their 24 hours (Meta allows a person 7 days). */
 export const sendHumanText = (env: Env, to: string, body: string) =>
   wa(env, { to, type: 'text', text: { body: clip(body, 4096), preview_url: false }, tag: 'HUMAN_AGENT' });
@@ -190,27 +238,27 @@ export const sendHumanText = (env: Env, to: string, body: string) =>
 export interface Row { id: string; title: string; description?: string }
 /** A list or buttons Meta refused on WhatsApp: the same choices as numbered text, and a typed
  *  number answers it like a tap (worker.ts optionFor). */
-async function orNumbered(env: Env, to: string, id: string | null, body: string, options: { id: string; title: string }[]) {
+async function orNumbered(env: Env, to: string, id: string | null, body: string, options: { id: string; title: string }[], idempotency_key?: string) {
   // only when Meta refused it: a timeout may still have delivered the buttons (never both)
   if (id || /^(web|fb|ig):/.test(to) || env.run?.refused === false) return id;
   // one option (Skip) is in the question's own words already: typing it answers it
-  const alt = await sendText(env, to, options.length > 1 ? `${body}\n\n${options.map((o, i) => `${i + 1}. ${o.title}`).join('\n')}` : body);
+  const alt = await sendText(env, to, options.length > 1 ? `${body}\n\n${options.map((o, i) => `${i + 1}. ${o.title}`).join('\n')}` : body, idempotency_key ? `${idempotency_key}:alt` : undefined);
   const sent = env.run?.out?.find((o) => o.wamid === alt);
   if (sent) sent.options = options;
   return alt;
 }
 
-export const sendList = async (env: Env, to: string, body: string, button: string, rows: Row[], footer?: string) =>
-  orNumbered(env, to, await wa(env, { to, type: 'interactive', interactive: {
+export const sendList = async (env: Env, to: string, body: string, button: string, rows: Row[], footer?: string, idempotency_key?: string) =>
+  orNumbered(env, to, await wa(env, { to, type: 'interactive', ...(idempotency_key ? { idempotency_key } : {}), interactive: {
     type: 'list', body: { text: clip(body, 4096) }, ...(footer ? { footer: { text: clip(footer, 60) } } : {}),
     action: { button, sections: [{ title: clip(button, 24), rows }] },
-  } }), body, rows.map((r) => ({ id: r.id, title: r.title })));
+  } }), body, rows.map((r) => ({ id: r.id, title: r.title })), idempotency_key);
 
-export const sendButtons = async (env: Env, to: string, body: string, buttons: { id: string; title: string }[]) =>
-  orNumbered(env, to, await wa(env, { to, type: 'interactive', interactive: {
+export const sendButtons = async (env: Env, to: string, body: string, buttons: { id: string; title: string }[], idempotency_key?: string) =>
+  orNumbered(env, to, await wa(env, { to, type: 'interactive', ...(idempotency_key ? { idempotency_key } : {}), interactive: {
     type: 'button', body: { text: clip(body, 1024) },
     action: { buttons: buttons.map((b) => ({ type: 'reply', reply: b })) },
-  } }), body, buttons);
+  } }), body, buttons, idempotency_key);
 
 /** An approved template (needed outside the 24-hour window). Parameters may not hold new lines. */
 export const sendTemplate = (env: Env, to: string, name: string, params: string[]) =>
@@ -249,9 +297,20 @@ type Schema = { required: string[]; properties: Record<string, { type: string; e
 function valid(out: unknown, schema: Schema): boolean {
   if (!out || typeof out !== 'object') return false;
   const o = out as Record<string, unknown>;
+  if (o.target_lang === undefined && 'target_lang' in schema.properties) {
+    o.target_lang = '';
+  }
+  if (o.service === undefined && 'service' in schema.properties) {
+    o.service = '';
+  }
+  if (o.question_category === undefined && 'question_category' in schema.properties) {
+    o.question_category = 'none';
+  }
+  for (const k of ['intents', 'requirements']) if (o[k] === undefined && k in schema.properties) o[k] = [];
+  for (const k of ['meeting_preference', 'next_field']) if (o[k] === undefined && k in schema.properties) o[k] = '';
   return schema.required.every((k) => {
     const p = schema.properties[k];
-    return typeof o[k] === p.type && (!p.enum || p.enum.includes(o[k] as string));
+    return (p.type === 'array' ? Array.isArray(o[k]) : typeof o[k] === p.type) && (!p.enum || p.enum.includes(o[k] as string));
   });
 }
 
@@ -268,7 +327,15 @@ async function aiAllowed(env: Env, team = false): Promise<boolean> {
   count(env);
   const row = await env.DB.prepare('INSERT INTO bot_limits (key, n, at) VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET n = n + 1 RETURNING n')
     .bind(key, clock.now()).first<{ n: number }>().catch(() => null);
-  const used = row?.n ?? 0;                                  // D1 unreachable: no cap rather than no AI
+  if (!row) {
+    // D1 unreachable: FAIL CLOSED to prevent unbounded external API requests
+    if (run) {
+      run.ai = { key, used: 0, extra: 1 };
+      return team;
+    }
+    return false;
+  }
+  const used = row.n;
   if (run) run.ai = { key, used, extra: 0 };
   if (used > cap && !team) console.error('[ai] the daily AI cap (AI_DAILY_CAP) is reached: fixed text until tomorrow');
   return team || used <= cap;                                // the team's and admin's saves are counted, never blocked
@@ -317,7 +384,7 @@ export async function chat<T>(env: Env, o: { system: string; user: string; schem
 
           count(env);
           const res = await executeAiCompletion(keyRecord, secretKey, {
-            system: o.system,
+            system: redact(o.system),
             user: redact(o.user),
             schema: o.schema,
             name: o.name,
@@ -329,11 +396,45 @@ export async function chat<T>(env: Env, o: { system: string; user: string; schem
               const out = JSON.parse(res.content.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
               if (valid(out, o.schema)) {
                 await env.DB.prepare("UPDATE ai_keys SET last_used_at = datetime('now'), status = 'healthy' WHERE id = ?").bind(keyRecord.id).run().catch(() => {});
+                console.log(JSON.stringify({
+                  tag: 'ai-diag',
+                  provider: keyRecord.provider,
+                  model: res.modelUsed || keyRecord.model || (keyRecord as any).model_name,
+                  latencyMs: res.latencyMs,
+                  status: 'success',
+                  classification: (out as Record<string, unknown>)?.kind || (out as Record<string, unknown>)?.intent || 'valid',
+                }));
                 return out as T;
+              } else {
+                console.log(JSON.stringify({
+                  tag: 'ai-diag',
+                  provider: keyRecord.provider,
+                  model: res.modelUsed || keyRecord.model || (keyRecord as any).model_name,
+                  latencyMs: res.latencyMs,
+                  status: 'invalid_shape',
+                  fallbackReason: 'schema_validation_failed',
+                }));
               }
             } catch {
+              console.log(JSON.stringify({
+                tag: 'ai-diag',
+                provider: keyRecord.provider,
+                model: res.modelUsed || keyRecord.model || (keyRecord as any).model_name,
+                latencyMs: res.latencyMs,
+                status: 'json_parse_error',
+                fallbackReason: 'json_parse_failed',
+              }));
               console.warn(`[ai] ${keyRecord.provider} (${keyRecord.name}) returned invalid JSON shape`);
             }
+          } else {
+            console.log(JSON.stringify({
+              tag: 'ai-diag',
+              provider: keyRecord.provider,
+              model: keyRecord.model || (keyRecord as any).model_name,
+              latencyMs: res.latencyMs,
+              status: res.status,
+              fallbackReason: res.error || 'request_failed',
+            }));
           }
 
           // Mark rate limit or error in background and failover immediately
@@ -365,23 +466,64 @@ export async function chat<T>(env: Env, o: { system: string; user: string; schem
       : 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
     const model = p === 'groq' ? env.GROQ_MODEL || 'openai/gpt-oss-20b' : env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
     count(env);
+    const t0 = clock.now();
     try {
       const r = await fetch(url, {
         method: 'POST',
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
         body: JSON.stringify({
           model,
-          messages: [{ role: 'system', content: o.system }, { role: 'user', content: redact(o.user) }],
+          messages: [{ role: 'system', content: redact(o.system) }, { role: 'user', content: redact(o.user) }],
           response_format: { type: 'json_schema', json_schema: { name: o.name, strict: true, schema: o.schema } },
         }),
         signal: AbortSignal.timeout(TIMEOUT),
       });
-      if (!r.ok) { console.warn(`[ai] ${p} ${r.status}`); continue; }
+      const latencyMs = clock.now() - t0;
+      if (!r.ok) {
+        console.log(JSON.stringify({
+          tag: 'ai-diag',
+          provider: p,
+          model,
+          latencyMs,
+          status: 'http_error',
+          fallbackReason: `HTTP_${r.status}`,
+        }));
+        console.warn(`[ai] ${p} ${r.status}`);
+        continue;
+      }
       const content = ((await r.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
       const out = typeof content === 'string' ? JSON.parse(content.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')) : null;
-      if (valid(out, o.schema)) return out as T;
+      if (valid(out, o.schema)) {
+        console.log(JSON.stringify({
+          tag: 'ai-diag',
+          provider: p,
+          model,
+          latencyMs,
+          status: 'success',
+          classification: (out as Record<string, unknown>)?.kind || (out as Record<string, unknown>)?.intent || 'valid',
+        }));
+        return out as T;
+      }
+      console.log(JSON.stringify({
+        tag: 'ai-diag',
+        provider: p,
+        model,
+        latencyMs,
+        status: 'invalid_shape',
+        fallbackReason: 'schema_validation_failed',
+      }));
       console.warn(`[ai] ${p} returned an invalid shape`);
-    } catch (e) { console.warn(`[ai] ${p} failed`, String(e).slice(0, 200)); }
+    } catch (e) {
+      console.log(JSON.stringify({
+        tag: 'ai-diag',
+        provider: p,
+        model,
+        latencyMs: clock.now() - t0,
+        status: 'error',
+        fallbackReason: String(e).slice(0, 100),
+      }));
+      console.warn(`[ai] ${p} failed`, String(e).slice(0, 200));
+    }
   }
   return null;
 }
@@ -447,27 +589,128 @@ export async function media(env: Env, id: string, max: number): Promise<{ bytes:
   } catch (e) { console.error('[wa] media failed', String(e).slice(0, 200)); return 'retry'; }
 }
 
-/** A voice note as text (Groq Whisper; Groq keeps no audio). `lang` is a hint (ISO 639-1). */
-export async function transcribe(env: Env, audio: ArrayBuffer, type: string, lang?: string): Promise<string | null> {
-  let groqKey = env.GROQ_API_KEY;
-  if (!groqKey && env.DB) {
-    const k = await env.DB.prepare("SELECT api_key_encrypted, key_nonce FROM ai_keys WHERE provider = 'groq' AND is_active = 1 AND (cooldown_until IS NULL OR datetime(cooldown_until) <= datetime('now')) ORDER BY sort_order ASC LIMIT 1").first<{ api_key_encrypted: string; key_nonce: string }>().catch(() => null);
-    if (k) {
-      try { groqKey = decryptApiKey(k.api_key_encrypted, k.key_nonce, env.AI_ENCRYPTION_KEY || env.WA_APP_SECRET); } catch {}
+export type VoiceReplyMode = 'text' | 'voice' | 'auto';
+
+/** Dispatches a playable WhatsApp voice note (PTT: push-to-talk with waveform) */
+export const sendVoice = (env: Env, to: string, audio: { url?: string; buffer?: ArrayBuffer | string; mimetype?: string }, idempotency_key?: string) =>
+  wa(env, {
+    to,
+    type: 'audio',
+    audio: {
+      url: audio.url,
+      data: audio.buffer,
+      ptt: true,
+      mimetype: audio.mimetype || 'audio/ogg; codecs=opus',
+    },
+    ...(idempotency_key ? { idempotency_key } : {}),
+  });
+
+/** Dispatches a WhatsApp document attachment (e.g. PDF quotation) */
+export const sendDocument = (env: Env, to: string, doc: { url?: string; buffer?: ArrayBuffer | Uint8Array | string; filename: string; caption?: string }, idempotency_key?: string) =>
+  wa(env, {
+    to,
+    type: 'document',
+    document: {
+      url: doc.url,
+      data: doc.buffer,
+      filename: clip(doc.filename, 255),
+      ...(doc.caption ? { caption: clip(doc.caption, 1024) } : {}),
+      mimetype: 'application/pdf',
+    },
+    ...(idempotency_key ? { idempotency_key } : {}),
+  });
+
+/** Text-to-speech synthesis interface. Strictly adheres to user directive:
+ *  "Do not enable paid TTS services without my approval."
+ *  Returns null until paid/configured TTS is approved and activated.
+ */
+export async function synthesizeSpeech(
+  _env: Env,
+  _text: string,
+  _lang: string,
+): Promise<{ buffer: ArrayBuffer; mimetype?: string } | null> {
+  return null;
+}
+
+/** A voice note as text (Groq Whisper; Groq keeps no audio). Spoken language is auto-detected first
+ *  so English, Malayalam, Hindi, Kannada, Tamil, or mixed phrases are transcribed naturally without
+ *  forcing Malayalam merely because Malayalam was previously selected.
+ */
+export async function transcribe(env: Env, audio: ArrayBuffer, type: string, langHint?: string): Promise<string | null> {
+  // Validate audio buffer size
+  if (!audio || audio.byteLength < 1 || audio.byteLength > 25 * 1024 * 1024) {
+    console.warn(`[ai] voice note rejected: invalid audio size (${audio?.byteLength ?? 0} bytes)`);
+    return null;
+  }
+  const cleanMime = type.split(';')[0].trim().toLowerCase();
+  if (!['audio/ogg', 'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/m4a', 'audio/mp4', 'audio/aac', 'audio/webm', 'video/mp4'].includes(cleanMime)) {
+    console.warn('[ai] voice note rejected: unsupported media type');
+    return null;
+  }
+
+  const keys: string[] = [];
+  if (env.GROQ_API_KEY) keys.push(env.GROQ_API_KEY);
+  if (env.DB) {
+    try {
+      const records = await env.DB.prepare(
+        "SELECT api_key_encrypted, key_nonce FROM ai_keys WHERE provider = 'groq' AND is_active = 1 AND (cooldown_until IS NULL OR datetime(cooldown_until) <= datetime('now')) ORDER BY sort_order ASC, created_at ASC"
+      ).all<{ api_key_encrypted: string; key_nonce: string }>();
+      for (const r of records.results) {
+        try {
+          const k = decryptApiKey(r.api_key_encrypted, r.key_nonce, env.AI_ENCRYPTION_KEY || env.WA_APP_SECRET);
+          if (k && !keys.includes(k)) keys.push(k);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (!keys.length || !(await aiAllowed(env))) return null;
+
+  const filename = cleanMime.includes('mpeg') || cleanMime.includes('mp3') ? 'voice.mp3'
+    : cleanMime.includes('wav') ? 'voice.wav'
+    : cleanMime.includes('m4a') || cleanMime.includes('mp4') || cleanMime.includes('aac') ? 'voice.m4a'
+    : cleanMime.includes('webm') ? 'voice.webm'
+    : 'voice.ogg';
+
+  const sendWhisper = async (apiKey: string, useLang?: string): Promise<{ ok: boolean; text: string | null }> => {
+    const form = new FormData();
+    form.append('file', new Blob([audio], { type: cleanMime }), filename);
+    form.append('model', env.WHISPER_MODEL || 'whisper-large-v3-turbo');
+    form.append('response_format', 'json');
+    if (useLang) form.append('language', useLang);
+    count(env);
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST', headers: { authorization: `Bearer ${apiKey}` }, body: form, signal: AbortSignal.timeout(15_000),
+      });
+      if (!r.ok) {
+        console.warn(`[ai] transcription ${r.status}`);
+        return { ok: false, text: null };
+      }
+      const data = ((await r.json()) as { text?: string });
+      return { ok: true, text: data?.text?.trim() || null };
+    } catch (e) {
+      console.warn('[ai] transcription failed', String(e).slice(0, 200));
+      return { ok: false, text: null };
+    }
+  };
+
+  // Strict safety cap: at most 2 transcription attempts across available keys
+  const candidateKeys = keys.slice(0, 2);
+  for (const apiKey of candidateKeys) {
+    if (langHint) {
+      const hintRes = await sendWhisper(apiKey, langHint);
+      if (hintRes.text) return hintRes.text;
+      // If language hint succeeded (HTTP 200) but produced empty transcript, fall back to auto-detect
+      if (hintRes.ok) {
+        const autoRes = await sendWhisper(apiKey, undefined);
+        if (autoRes.text) return autoRes.text;
+      }
+      break; // do not retry other keys if audio was successfully processed by provider
+    } else {
+      const autoRes = await sendWhisper(apiKey, undefined);
+      if (autoRes.text) return autoRes.text;
     }
   }
-  if (!groqKey || !(await aiAllowed(env))) return null;
-  const form = new FormData();
-  form.append('file', new Blob([audio], { type }), type.includes('mpeg') ? 'voice.mp3' : 'voice.ogg');
-  form.append('model', env.WHISPER_MODEL || 'whisper-large-v3-turbo');
-  form.append('response_format', 'json');
-  if (lang) form.append('language', lang);
-  count(env);
-  try {
-    const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST', headers: { authorization: `Bearer ${env.GROQ_API_KEY}` }, body: form, signal: AbortSignal.timeout(15_000),
-    });
-    if (!r.ok) { console.warn('[ai] transcription', r.status); return null; }
-    return ((await r.json()) as { text?: string }).text?.trim() || null;
-  } catch (e) { console.warn('[ai] transcription failed', String(e).slice(0, 200)); return null; }
+  return null;
 }

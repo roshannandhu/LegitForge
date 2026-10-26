@@ -10,7 +10,7 @@
  *  ponytail: one process, one WhatsApp number: never run Render and the laptop at the same time. */
 
 import makeWASocket, {
-  Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, decryptPollVote,
+  Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, decryptPollVote, fetchLatestWaWebVersion,
   getAggregateVotesInPollMessage, getKeyAuthor, initAuthCreds, isLidUser, jidNormalizedUser, proto,
   useMultiFileAuthState, type AuthenticationState, type WAMessage, type WASocket,
 } from '@whiskeysockets/baileys';
@@ -21,8 +21,8 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import qrcode from 'qrcode-terminal';
-import { addressOf, chosen, isPersonChat, jidOf, labels, pollVote, toBaileys, toCloudMessage, tunnelUrl, unwrap, webhookBody, type Option } from './convert.ts';
-import { rest, supabaseAuth, supabasePolls, type Kit } from './store.ts';
+import { addressOf, chosen, isBacklog, isPersonChat, jidOf, labels, pollVote, toBaileys, toCloudMessage, tunnelUrl, unwrap, webhookBody, type Option } from './convert.ts';
+import { drainUndelivered, queueUndelivered, rest, supabaseAuth, supabasePolls, supabaseIdempotency, type Kit } from './store.ts';
 
 const env = process.env;
 const BOT = env.BOT_WEBHOOK_URL ?? '';                      // https://legitforge-bot.<subdomain>.workers.dev/webhook
@@ -30,11 +30,14 @@ const SECRET = env.WA_APP_SECRET ?? '';                     // the same secret a
 const PHONE_ID = env.WA_PHONE_NUMBER_ID || 'baileys';        // the bot's WA_PHONE_NUMBER_ID must be the same
 const PORT = Number(env.PORT || 8790);
 const DATA = env.DATA_DIR || 'data';                        // the login (keep it private, back it up) and the open polls
+const MAX_AGE_MIN = Number(env.GATEWAY_MAX_AGE_MIN || 0);      // optional: skip messages older than this many minutes (the backlog after an outage); 0 = off
 const PAIR = (env.PAIR_PHONE ?? '').replace(/\D/g, '');      // optional: a pairing code for this number instead of a QR code
 if (!BOT || SECRET.length < 16) { console.error('Set BOT_WEBHOOK_URL and WA_APP_SECRET (16+ characters, the bot Worker\'s too).'); process.exit(1); }
 const kit: Kit = { BufferJSON, initAuthCreds, syncKey: (v) => proto.Message.AppStateSyncKeyData.fromObject(v as object) };
 const db = env.SUPABASE_URL && env.SUPABASE_SECRET_KEY ? rest(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY) : null;
 const pollStore = db ? supabasePolls(db, kit) : null;
+const idempStore = db ? supabaseIdempotency(db) : null;
+const idempFile = `${DATA}/idempotency.json`;
 // Its public address: Render's own, one set by hand (PUBLIC_URL), else a quick tunnel (the laptop).
 const FIXED = (env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
 
@@ -64,6 +67,7 @@ function toSecretBuffer(v: unknown): Buffer | null {
 // (the bot fetches them once) and read receipts: in memory, the last few hundred.
 const sent = new Map<string, WAMessage>(), received = new Map<string, WAMessage>();
 const seenVotes = new Set<string>();
+const sentIdempotency = new Map<string, string>();
 const keep = (map: Map<string, WAMessage>, m: WAMessage, max = 500) => {
   if (!m.key.id) return;
   map.set(m.key.id, m);
@@ -83,19 +87,102 @@ const savePoll = async (id: string) => {
 
 /* ------------------------------------------------------------------ to the bot */
 
-/** One chat's messages to the bot, retried while it is unavailable (it answers 500 when Supabase
- *  is down: nothing is lost, the bot stores before it answers). */
-async function toBot(from: string, name: string | null | undefined, messages: Record<string, unknown>[]) {
-  const body = JSON.stringify(webhookBody(PHONE_ID, from, name, messages));
-  for (let attempt = 0, delay = 2000; attempt < 6; attempt++, delay *= 2) {
+export interface DeliveryAck {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+/** One signed webhook body to the bot, retried with explicit acknowledgements.
+ *  Returns ok: true on HTTP 200, or ok: false if refused or retries exhausted. */
+async function post(body: string): Promise<DeliveryAck> {
+  for (let attempt = 0, delay = 1000; attempt < 5; attempt++, delay = Math.min(delay * 2, 8000)) {
     try {
-      const r = await fetch(BOT, { method: 'POST', headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(body) }, body, signal: AbortSignal.timeout(15_000) });
-      if (r.ok) return;
-      if (r.status < 500) { log.error({ status: r.status }, 'the bot refused a message'); return; }
-    } catch (e) { log.warn({ e: String(e) }, 'the bot is not reachable'); }
-    await wait(delay);
+      const r = await fetch(BOT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(body) },
+        body,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (r.ok) return { ok: true, status: r.status };
+      if (r.status < 500) {
+        log.error({ status: r.status }, 'the bot refused a message');
+        return { ok: false, status: r.status, error: `HTTP_${r.status}` };
+      }
+    } catch (e) {
+      log.warn({ e: String(e), attempt }, 'the bot is not reachable');
+    }
+    await wait(delay + Math.floor(Math.random() * 200));
   }
-  log.error({ from }, 'gave up passing a message to the bot');
+  log.error('gave up passing a message to the bot');
+  return { ok: false, error: 'TIMEOUT_EXHAUSTED' };
+}
+
+/** One chat's messages to the bot. A delivery that finally fails is kept in DATA/undelivered.jsonl and
+ *  replayed after the next successful register() (store.ts), so a bot or network outage loses nothing. */
+async function toBot(from: string, name: string | null | undefined, messages: Record<string, unknown>[]): Promise<DeliveryAck> {
+  const body = JSON.stringify(webhookBody(PHONE_ID, from, name, messages));
+  const ack = await post(body);
+  if (!ack.ok) await queueUndelivered(DATA, body).catch((e) => log.error({ e: String(e), from }, 'message not queued: lost'));
+  return ack;
+}
+
+const inFlightVotes = new Map<string, Promise<DeliveryAck>>();
+
+async function deliverVoteWithAck(
+  from: string,
+  name: string | null | undefined,
+  voteId: string,
+  pollId: string,
+  voteMsgId: string,
+  chosenOption: Option,
+  timestamp: string,
+): Promise<boolean> {
+  const primaryKey = voteMsgId ? `poll.${pollId}.${voteMsgId}` : voteId;
+  if (seenVotes.has(primaryKey) || seenVotes.has(voteId)) {
+    console.log(`[poll] duplicate vote ignored for ${pollId}: ${primaryKey}`);
+    return true;
+  }
+
+  let active = inFlightVotes.get(primaryKey);
+  if (!active) {
+    const payload = pollVote(from, voteId, pollId, chosenOption, timestamp);
+    active = toBot(from, name, [payload]);
+    inFlightVotes.set(primaryKey, active);
+  }
+
+  try {
+    const ack = await active;
+    // NOTE: ack.ok confirms HTTP transport acceptance by the Cloudflare Worker webhook.
+    // It does NOT indicate completed conversational processing or WhatsApp device delivery,
+    // which follow asynchronously through the Worker's pipeline and Baileys outbound queue.
+    if (ack.ok) {
+      seenVotes.add(voteId);
+      if (voteMsgId) seenVotes.add(primaryKey);
+      while (seenVotes.size > 2000) seenVotes.delete(seenVotes.keys().next().value!);
+
+      // Asynchronous best-effort delete-for-everyone for answered poll (never blocks reply)
+      if (sock && pollId && polls[pollId]?.message?.key) {
+        const pollKey = polls[pollId].message.key;
+        const targetJid = jidOf(from);
+        Promise.resolve().then(async () => {
+          try {
+            await sock?.sendMessage(targetJid, { delete: pollKey });
+            console.log(`[poll] auto-deleted answered poll ${pollId} for ${from}`);
+          } catch (delErr) {
+            console.warn(`[poll] best-effort delete failed for ${pollId} (non-blocking):`, delErr);
+          }
+        });
+      }
+
+      return true;
+    } else {
+      console.warn(`[poll] toBot delivery unconfirmed (${ack.error || ack.status}) for ${primaryKey}; queued for replay`);
+      return false;
+    }
+  } finally {
+    inFlightVotes.delete(primaryKey);
+  }
 }
 
 /** The client's phone number when WhatsApp gives it, for a hidden-number (LID) chat too. */
@@ -126,7 +213,22 @@ async function send(sock: WASocket, payload: Record<string, any>): Promise<strin
       await wait(180 + Math.min(500, (out.kind === 'text' ? out.text.length : 40) * 4));
       const m = out.kind === 'text'
         ? await sock.sendMessage(jid, { text: out.text })
-        : await sock.sendMessage(jid, { poll: { name: out.name, values: labels(out.options), selectableCount: 1 } });
+        : out.kind === 'poll'
+        ? await sock.sendMessage(jid, { poll: { name: out.name, values: labels(out.options), selectableCount: 1 } })
+        : out.kind === 'audio'
+        ? await sock.sendMessage(jid, {
+            audio: out.buffer ? Buffer.from(out.buffer as any) : { url: out.url! },
+            mimetype: out.mimetype || 'audio/ogg; codecs=opus',
+            ptt: out.ptt ?? true,
+          })
+        : out.kind === 'document'
+        ? await sock.sendMessage(jid, {
+            document: out.buffer ? Buffer.from(out.buffer as any) : { url: out.url! },
+            fileName: out.filename,
+            caption: out.caption,
+            mimetype: out.mimetype || 'application/pdf',
+          })
+        : null;
       if (!m?.key.id) return null;
       keep(sent, m);
       if (out.kind === 'poll') { polls[m.key.id] = { options: out.options, message: m, at: Date.now() }; await savePoll(m.key.id); }
@@ -148,8 +250,11 @@ async function connect() {
   const { state, saveCreds } = store
     ? { state: store.state as unknown as AuthenticationState, saveCreds: store.saveCreds }
     : await useMultiFileAuthState(`${DATA}/auth`);
+  // WhatsApp turns away clients whose built-in Web version is old ("Couldn't link device"): ask for the current one, keep the built-in one if that fails.
+  const latest = await Promise.race([fetchLatestWaWebVersion(), new Promise<null>((done) => setTimeout(() => done(null), 8000))]).catch(() => null);
   const s = makeWASocket({
     auth: state, logger: log, browser: Browsers.ubuntu('Legit Forge'), markOnlineOnConnect: false, syncFullHistory: false,
+    ...(latest && 'version' in latest && Array.isArray(latest.version) ? { version: latest.version as [number, number, number] } : {}),
     getMessage: async (key) => (key.id && (sent.get(key.id) ?? polls[key.id]?.message)?.message) || undefined,
   });
   sock = s;
@@ -180,6 +285,8 @@ async function connect() {
   s.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;                           // history from the phone is not new mail
     for (const m of messages) {
+      // After a long outage WhatsApp delivers the backlog: with GATEWAY_MAX_AGE_MIN set, messages older than that stay on the phone for the team and the bot never sees them (no replies, no receipts).
+      if (isBacklog(m.messageTimestamp, Date.now(), MAX_AGE_MIN)) { console.log(`Skipped an old message (backlog, > ${MAX_AGE_MIN} min).`); continue; }
       const from = await senderOf(s, m);
       if (!from) continue;
 
@@ -196,7 +303,19 @@ async function connect() {
         }
         if (poll && pollId) {
           const me = jidNormalizedUser(s.user?.id ?? '');
-          const creator = getKeyAuthor(creationKey, me) || me;
+          const myRawId = s.user?.id ?? '';
+          const myLid = (s.user as Record<string, any>)?.lid ?? (s.authState?.creds?.me as Record<string, any>)?.lid ?? '';
+          const creatorCandidates = [
+            me,
+            myRawId,
+            myLid ? jidNormalizedUser(myLid) : '',
+            myLid,
+            getKeyAuthor(creationKey, me),
+            creationKey.participant,
+            creationKey.remoteJid,
+          ].filter(Boolean) as string[];
+          const uniqueCreators = [...new Set(creatorCandidates)];
+
           const rawSecret = poll.message?.message?.messageContextInfo?.messageSecret
             ?? (poll.message?.message as Record<string, any>)?.pollCreationMessageV3?.messageContextInfo?.messageSecret
             ?? (poll.message?.message as Record<string, any>)?.pollCreationMessage?.messageContextInfo?.messageSecret
@@ -212,25 +331,44 @@ async function connect() {
               m.key.participant,
               (m.key as Record<string, any>).remoteJidAlt,
               (m.key as Record<string, any>).participantAlt,
+              from ? `${from}@s.whatsapp.net` : null,
             ].filter(Boolean) as string[];
+
             if (m.key.remoteJid && isLidUser(m.key.remoteJid)) {
               const pn = await s.signalRepository.lidMapping.getPNForLID(m.key.remoteJid).catch(() => null);
               if (pn) candidates.push(pn);
+            } else if (m.key.remoteJid && isPersonChat(m.key.remoteJid)) {
+              const lid = await s.signalRepository.lidMapping.getLIDForPN(m.key.remoteJid).catch(() => null);
+              if (lid) candidates.push(lid);
+            }
+            if (from && isPersonChat(jidOf(from))) {
+              const lid = await s.signalRepository.lidMapping.getLIDForPN(jidOf(from)).catch(() => null);
+              if (lid) candidates.push(lid);
             }
             for (const c of [...candidates]) candidates.push(jidNormalizedUser(c));
-            const uniqueCandidates = [...new Set(candidates)];
+            const uniqueVoters = [...new Set(candidates)];
 
             let decrypted: proto.Message.PollVoteMessage | null = null;
-            for (const cand of uniqueCandidates) {
-              try {
-                decrypted = decryptPollVote(pollUpdate.vote, {
-                  pollEncKey,
-                  pollCreatorJid: creator,
-                  pollMsgId: pollId,
-                  voterJid: cand,
-                });
-                if (decrypted) break;
-              } catch {}
+            let matchedCreator = '';
+            let matchedVoter = '';
+
+            for (const cr of uniqueCreators) {
+              for (const vo of uniqueVoters) {
+                try {
+                  decrypted = decryptPollVote(pollUpdate.vote, {
+                    pollEncKey,
+                    pollCreatorJid: cr,
+                    pollMsgId: pollId,
+                    voterJid: vo,
+                  });
+                  if (decrypted) {
+                    matchedCreator = cr;
+                    matchedVoter = vo;
+                    break;
+                  }
+                } catch {}
+              }
+              if (decrypted) break;
             }
 
             if (decrypted?.selectedOptions?.length) {
@@ -249,19 +387,13 @@ async function connect() {
               if (chosenOption) {
                 const voteMsgId = m.key.id ?? '';
                 const voteId = `poll.${pollId}.${voteMsgId || Date.now()}`;
-                const dedupKey = `${from}:${pollId}:${chosenOption.id}`;
-                if (seenVotes.has(voteId) || seenVotes.has(dedupKey) || (voteMsgId && seenVotes.has(`poll.${pollId}.${voteMsgId}`))) {
-                  continue;
-                }
-                seenVotes.add(voteId);
-                seenVotes.add(dedupKey);
-                if (voteMsgId) seenVotes.add(`poll.${pollId}.${voteMsgId}`);
-                while (seenVotes.size > 1000) seenVotes.delete(seenVotes.keys().next().value!);
                 const timestamp = String(Math.floor(Number(pollUpdate.senderTimestampMs ?? Date.now()) / 1000));
-                console.log(`[poll] decoded selection for ${pollId} from ${from} in ${Date.now() - t0}ms: ${chosenOption.id} ("${chosenOption.title}")`);
-                await toBot(from, m.pushName ?? null, [pollVote(from, voteId, pollId, chosenOption, timestamp)]);
+                console.log(`[poll] decoded selection for ${pollId} from ${from} (cr: ${matchedCreator}, vo: ${matchedVoter}) in ${Date.now() - t0}ms: ${chosenOption.id} ("${chosenOption.title}")`);
+                await deliverVoteWithAck(from, m.pushName ?? null, voteId, pollId, voteMsgId, chosenOption, timestamp);
                 continue;
               }
+            } else {
+              console.warn(`[poll] could not decrypt vote for ${pollId} from ${from} across ${uniqueCreators.length} creators and ${uniqueVoters.length} voters`);
             }
           }
         }
@@ -278,9 +410,14 @@ async function connect() {
   // A tap on a poll option if emitted as a messages.update
   s.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates) {
-      const poll = key.id ? polls[key.id] : undefined;
+      let poll = key.id ? polls[key.id] : undefined;
+      if (!poll && key.id && pollStore) {
+        const loaded = await pollStore.load().catch(() => ({})) as Record<string, Poll>;
+        if (loaded[key.id]) { poll = loaded[key.id]; polls[key.id] = poll; }
+      }
       if (!update.pollUpdates?.length || !poll) continue;
-      const votes = getAggregateVotesInPollMessage({ message: poll.message.message, pollUpdates: update.pollUpdates });
+      const meNormalized = jidNormalizedUser(s.user?.id ?? '');
+      const votes = getAggregateVotesInPollMessage({ message: poll.message.message, pollUpdates: update.pollUpdates }, meNormalized);
       const option = chosen(poll.options, votes);
       const vote = update.pollUpdates.at(-1)!;
       let from: string | null = null;
@@ -293,16 +430,9 @@ async function connect() {
       if (!option || !from) continue;
       const voteMsgId = vote.pollUpdateMessageKey?.id ?? '';
       const voteId = `poll.${key.id}.${voteMsgId || vote.senderTimestampMs || Date.now()}`;
-      const dedupKey = `${from}:${key.id}:${option.id}`;
-      if (seenVotes.has(voteId) || seenVotes.has(dedupKey) || (voteMsgId && seenVotes.has(`poll.${key.id}.${voteMsgId}`))) {
-        continue;
-      }
-      seenVotes.add(voteId);
-      seenVotes.add(dedupKey);
-      if (voteMsgId) seenVotes.add(`poll.${key.id}.${voteMsgId}`);
-      while (seenVotes.size > 1000) seenVotes.delete(seenVotes.keys().next().value!);
+      const timestamp = String(Math.floor(Number(vote.senderTimestampMs ?? Date.now()) / 1000));
       console.log(`[poll-update] aggregate selection for ${key.id} from ${from}: ${option.id} ("${option.title}")`);
-      await toBot(from, null, [pollVote(from, voteId, key.id!, option, String(Math.floor(Number(vote.senderTimestampMs ?? Date.now()) / 1000)))]);
+      await deliverVoteWithAck(from, null, voteId, key.id!, voteMsgId, option, timestamp);
     }
   });
 }
@@ -364,8 +494,22 @@ createServer(async (req, res) => {
     if (m) await sock.readMessages([m.key]).catch(() => undefined);
     return reply(res, 200, { success: true });
   }
+  if (payload.idempotency_key && sentIdempotency.has(String(payload.idempotency_key))) {
+    const cachedId = sentIdempotency.get(String(payload.idempotency_key))!;
+    return reply(res, 200, { messages: [{ id: cachedId }] });
+  }
   try {
     const id = await send(sock, payload);
+    if (id && payload.idempotency_key) {
+      const idempKey = String(payload.idempotency_key);
+      sentIdempotency.set(idempKey, id);
+      while (sentIdempotency.size > 1000) sentIdempotency.delete(sentIdempotency.keys().next().value!);
+      if (idempStore) {
+        idempStore.save(idempKey, id).catch((e) => log.warn({ e: String(e) }, 'idempotency save failed'));
+      } else {
+        writeFile(idempFile, JSON.stringify(Object.fromEntries(sentIdempotency))).catch(() => {});
+      }
+    }
     return id ? reply(res, 200, { messages: [{ id }] }) : reply(res, 400, { error: 'nothing-sent' });
   } catch (e) { log.warn({ e: String(e) }, 'send failed'); return reply(res, 502, { error: 'send' }); }
 }).listen(PORT, () => console.log(`Gateway listening on :${PORT} (POST /send, POST /admin, GET /status, GET /media/<id>, GET /health).`));
@@ -380,6 +524,10 @@ async function register() {
   const r = await fetch(new URL('/gateway', BOT), { method: 'POST', headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(raw) }, body: raw, signal: AbortSignal.timeout(15_000) })
     .catch((e) => { log.warn({ e: String(e) }, 'the bot is not reachable'); return null; });
   if (r && !r.ok) console.error(`The bot refused this gateway's address (${r.status}): is WA_APP_SECRET the same on both?`);
+  if (r?.ok) {                                              // the bot is reachable: hand over what it missed
+    const replayed = await drainUndelivered(DATA, async (b) => (await post(b)).ok).catch((e) => { log.error({ e: String(e) }, 'replay failed'); return 0; });
+    if (replayed) console.log(`Replayed ${replayed} message(s) the bot had missed.`);
+  }
 }
 /** The laptop: a Cloudflare quick tunnel (a new https://….trycloudflare.com each start), kept running. */
 function tunnel() {
@@ -399,4 +547,15 @@ if (!db) await mkdir(DATA, { recursive: true });
 polls = pollStore ? await pollStore.load().catch(() => ({})) as Record<string, Poll>
   : JSON.parse(await readFile(pollFile, 'utf8').catch(() => '{}'), BufferJSON.reviver);
 pollStore?.prune().catch(() => undefined);
+
+if (idempStore) {
+  const loaded = await idempStore.load().catch(() => ({} as Record<string, string>));
+  for (const [k, v] of Object.entries(loaded)) sentIdempotency.set(k, v);
+  idempStore.prune().catch(() => undefined);
+} else {
+  try {
+    const raw = JSON.parse(await readFile(idempFile, 'utf8').catch(() => '{}'));
+    for (const [k, v] of Object.entries(raw)) if (typeof v === 'string') sentIdempotency.set(k, v);
+  } catch {}
+}
 await connect();

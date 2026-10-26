@@ -12,7 +12,7 @@ export default async function AdminProjects() {
     <>
       <h1 className="type-h2">Projects</h1>
       <p className="admin-lead">
-        Published projects replace the placeholders on /work, in this order. Star ★ the ones for the
+        Only published projects show on /work, in this order. Star ★ the ones for the
         home page's rail (it shows them in this order; with none starred it shows them all). Drafts stay
         private: open one and use Preview.
       </p>
@@ -20,7 +20,7 @@ export default async function AdminProjects() {
       <section className="admin-section" aria-labelledby="list-h">
         <h2 id="list-h" className="type-h3">All projects</h2>
         {rows.length === 0 ? (
-          <p className="admin-empty">No projects yet. The site shows its placeholders until you publish one.</p>
+          <p className="admin-empty">No projects yet. The site shows no work until you publish one.</p>
         ) : (
           <div className="admin-table-wrap">
             <table className="admin-table is-stacked admin-projects-table">

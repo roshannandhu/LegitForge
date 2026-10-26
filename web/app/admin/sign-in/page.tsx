@@ -11,6 +11,7 @@ export const metadata: Metadata = { title: 'Admin sign-in' };
  *  admin page sends visitors who aren't signed in here. */
 export default async function SignIn() {
   if (await adminIdentity()) redirect('/admin');
+
   return (
     <div className="admin-signin">
       <span className="admin-signin-seal"><CoinMark /></span>

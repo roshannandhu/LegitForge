@@ -7,7 +7,9 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { revalidatePath, updateTag } from 'next/cache';
-import { isOwner, ownerEmails, requireAdmin, SESSION_COOKIE } from '@/lib/admin/auth';
+import { requireAdmin, SESSION_COOKIE } from '@/lib/admin/auth';
+import { auditAdmin } from '@/lib/admin/audit';
+import { setGoogleEmail } from '@/lib/admin/team-access';
 import * as db from '@/lib/admin/db';
 import { getEnv } from '@/lib/cf';
 import { teamFromDb, TEAM_DEFAULTS } from '@/lib/team';
@@ -16,6 +18,7 @@ import { BriefError, briefFrom, nameOnly, parseRepo, repoBrief, repoDataFrom, ty
 import { ConnectError, checkState, connectApp, privateRepoAccess } from '@/lib/admin/github-app';
 import { companyFromForm } from '@/lib/company';
 import { deleteBotMember, saveBotMember } from '@/lib/admin/bot-team';
+import { bot } from '@/lib/admin/bot';
 
 const str = (f: FormData, k: string, max = 2000) => String(f.get(k) ?? '').trim().slice(0, max);
 const opt = (f: FormData, k: string, max = 2000) => str(f, k, max) || null;
@@ -72,11 +75,10 @@ export async function projectFromGithubAction(url: string, fetched?: string, fro
   return { id, title: b.title, alt: `Screenshot of ${b.title}` };
 }
 
-/** GitHub's redirect back after an owner created the private-repos app (app/admin/github):
- *  owners only, and only the owner who started it within the hour (the signed `state`). */
+/** GitHub's redirect back after an admin created the private-repos app (app/admin/github):
+ *  only the admin who started it, within the hour (the signed `state`). */
 export async function connectGithubAppAction(code: string, state: string, fetched?: string): Promise<{ ok: true } | { error: string }> {
   const who = await requireAdmin();
-  if (!(await isOwner(who))) return { error: 'Only the owners can connect GitHub.' };
   const key = (await getEnv())?.ADMIN_SESSION_KEY;
   if (!key || !(await checkState(String(state ?? ''), who, key))) {
     return { error: 'This link has expired or was started by someone else. Go back to Projects and press Connect GitHub again.' };
@@ -85,6 +87,7 @@ export async function connectGithubAppAction(code: string, state: string, fetche
   catch (e) {
     return { error: e instanceof ConnectError ? e.message : 'Couldn’t finish connecting GitHub. Go back to Projects and press Connect GitHub again.' };
   }
+  await auditAdmin(who, 'github_app_connected', 'github');
   revalidatePath('/admin/projects');
   return { ok: true };
 }
@@ -218,13 +221,32 @@ export async function leadStatusAction(id: string, f: FormData) {
 }
 
 /** Delete a lead for good (spam, tests). The button asks first. */
-export async function deleteLeadAction(id: string) {
-  await requireAdmin();
-  await db.deleteLead(id);
+export async function deleteLeadAction(id: string, f: FormData) {
+  const actor = await requireAdmin();
+  if (f.get('confirm_lead') !== id) throw new Error('Confirm the exact lead before deletion.');
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error('Invalid lead identity.');
+  const database = await db.adminDb();
+  if (!(await database.prepare('SELECT id FROM leads WHERE id = ?').bind(id).first())) return;
+  const b = await bot();
+  if (b) {
+    const result = await b.deleteLead(id);
+    if ('error' in result) throw new Error(result.error);
+  }
   // and the files a WhatsApp client sent with it (bot/worker.ts keeps at most 20 per enquiry)
   const media = (await getEnv())?.MEDIA;
-  const sent = media ? (await media.list({ prefix: `leads/${id}/` })).objects.map((o) => o.key) : [];
-  if (media && sent.length) await media.delete(sent);
+  if (media) {
+    let cursor: string | undefined;
+    do {
+      const page = await media.list({ prefix: `leads/${id}/`, cursor });
+      if (page.objects.length) await media.delete(page.objects.map((o) => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+  await database.batch([
+    database.prepare('DELETE FROM leads WHERE id = ?').bind(id),
+    database.prepare("INSERT INTO audit_events (actor_identity, actor_role, action_type, target_id, after_state) VALUES (?, 'admin', 'lead_deleted', ?, ?)")
+      .bind(actor, id, JSON.stringify({ scope: `lead:${id}`, sharedConversationPreserved: true })),
+  ]);
   revalidatePath('/admin/leads');
   revalidatePath('/admin');    // the overview's counts
 }
@@ -280,7 +302,7 @@ export async function importTeamAction() {
 const httpsOrNull = (v: string | null) => (v && /^https:\/\/\S+$/.test(v) ? v : null);
 
 export async function saveMemberAction(id: string, _: FormState, f: FormData): Promise<FormState> {
-  await requireAdmin();
+  const actor = await requireAdmin();
   const slug = str(f, 'slug', 60), idCode = str(f, 'id_code', 12).toUpperCase();
   const rawPhone = str(f, 'whatsapp', 30);
   const whatsapp = rawPhone.replace(/\D/g, '');
@@ -330,9 +352,12 @@ export async function saveMemberAction(id: string, _: FormState, f: FormData): P
     }
     if (oldPhone !== whatsapp) {
       await deleteBotMember(oldPhone).catch(() => {});
+      await db.moveMemberPermission(await db.adminDb(), oldPhone, whatsapp).catch((e) => console.error('[admin] failed to move team_permissions:', e));
     }
   }
   await saveBotMember({ whatsapp, name: str(f, 'name', 80), services: existingServices, status: existingStatus }).catch((e) => console.error('[admin] failed to sync bot_team:', e));
+
+  await auditAdmin(actor, 'team_member_updated', id, { name: str(f, 'name', 80), phoneChanged: !!oldPhone && oldPhone !== whatsapp });   // a new number is staff at once, the old one stops
 
   if (before.slug !== slug) { await db.renameCredits(before.slug, slug); updateTag('projects'); }
   updateTag('team');
@@ -349,8 +374,23 @@ export async function publishMemberAction(id: string, published: boolean) {
   revalidatePath('/admin/team');
 }
 
+/** The signed-in admin's own team record (their Google email): it is never deactivated, deleted or re-pointed by their own click. */
+const isSelf = (m: { google_email?: string | null }, actor: string) => !!m.google_email && m.google_email.toLowerCase() === actor;
+
+export async function activateMemberAction(id: string, active: boolean): Promise<void> {
+  const actor = await requireAdmin();
+  const m = await db.getMember(id);
+  if (!m) return;
+  if (!active && isSelf(m, actor)) return;          // nobody locks themselves out by their own click
+  await db.setMemberActive(id, active);
+  await auditAdmin(actor, active ? 'team_member_activated' : 'team_member_deactivated', id, active ? { name: m.name } : { name: m.name, identity_reset: true });
+  updateTag('team');
+  revalidatePath('/admin/team');
+  revalidatePath(`/admin/team/${id}`);
+}
+
 export async function createMemberAction(_: FormState, f: FormData): Promise<FormState> {
-  await requireAdmin();
+  const actor = await requireAdmin();
   const name = str(f, 'name', 80), role = str(f, 'role', 80);
   const rawPhone = str(f, 'whatsapp', 30);
   const whatsapp = rawPhone.replace(/\D/g, '');
@@ -365,6 +405,7 @@ export async function createMemberAction(_: FormState, f: FormData): Promise<For
   if (clashPhone) return { error: `WhatsApp number +${whatsapp} is already assigned to ${clashPhone.name}.` };
 
   const id = await db.createMember(name, role, slug, whatsapp);
+  await auditAdmin(actor, 'team_member_created', id, { name });
   // Automatically sync to bot_team routing table for WhatsApp client alerts
   await saveBotMember({ whatsapp, name, services: [], status: 'free' }).catch(() => {});
 
@@ -380,10 +421,12 @@ export async function moveMemberAction(id: string, dir: -1 | 1) {
 }
 
 export async function deleteMemberAction(id: string, f: FormData) {
-  await requireAdmin();
+  const actor = await requireAdmin();
   if (f.get('confirm') !== 'on') return;
   const gone = await db.getMember(id);
+  if (gone && isSelf(gone, actor)) return;          // nobody locks themselves out by their own click
   const key = await db.deleteMember(id);
+  await auditAdmin(actor, 'team_member_deleted', id, { name: gone?.name });
   if (gone) { await db.renameCredits(gone.slug, null); updateTag('projects'); }
   const media = (await getEnv())?.MEDIA;
   if (media && key) await media.delete(key);
@@ -398,6 +441,28 @@ export async function regenerateCardAction(id: string): Promise<FormState> {
   updateTag('team');
   revalidatePath(`/admin/team/${id}`);
   return { ok: 'The ID card will redraw on every page.' };
+}
+
+/** Admin → Team → Google account for Website Admin: who this person signs in as. A different email clears the linked account (the next sign-in links again); blank unlinks. */
+export async function saveMemberGoogleAction(id: string, _: FormState, f: FormData): Promise<FormState> {
+  const actor = await requireAdmin();
+  const m = await db.getMember(id);
+  if (!m) return { error: 'That person no longer exists.' };
+  const wanted = str(f, 'google_email', 254).toLowerCase();
+  if (isSelf(m, actor) && wanted !== actor) return { error: 'Ask another admin to change your own Google account: changing it ends your access.' };
+  const r = await setGoogleEmail(await db.adminDb(), id, wanted);
+  if (!r.ok) return { error: r.error };
+  await auditAdmin(actor, 'team_google_account_changed', id, { name: m.name, email: r.email });
+  revalidatePath(`/admin/team/${id}`);
+  revalidatePath('/admin/access');
+  return { ok: r.email ? `Saved. ${m.name} signs in with ${r.email}; their first sign-in links the account.` : 'Unlinked: this person can no longer sign in to the Website Admin.' };
+}
+
+export async function unlinkMemberGoogleAction(id: string): Promise<FormState> {
+  await requireAdmin();
+  const blank = new FormData();
+  blank.set('google_email', '');
+  return saveMemberGoogleAction(id, undefined, blank);
 }
 
 export async function removeMemberPhotoAction(id: string) {
@@ -453,51 +518,39 @@ export async function captureCoverAction(projectId: string): Promise<FormState> 
 }
 
 /* ------------------------------------------------------------------ access */
-/** Admin → Access: the Google accounts that may sign in besides the owners (ADMIN_EMAILS).
- *  lib/admin/auth.ts checks this list on every request, so a removal takes effect at once.
- *  Only owners may change it: an added admin can't add more people or lock others out. */
-const EMAIL = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
-
-export async function addAdminEmailAction(_: FormState, f: FormData): Promise<FormState> {
-  const who = await requireAdmin();
-  if (!(await isOwner(who))) return { error: 'Only the owners can change who can sign in.' };
-  const email = str(f, 'email', 254).toLowerCase();
-  if (!EMAIL.test(email)) return { error: 'Enter the Google account’s email, like name@gmail.com.' };
-  if ((await ownerEmails()).includes(email)) return { error: `${email} is an owner: it can always sign in.` };
-  await db.addAdminEmail(email, who);
-  revalidatePath('/admin/access');
-  return { ok: `${email} can now sign in with Google.` };
-}
-
+/** Admin → Access: D1 admin_emails (migration 0006) no longer grants sign-in, whatever it holds. A legacy row can only be deleted;
+ *  people sign in as the Google account on their Admin → Team record (lib/admin/team-access.ts). */
 export async function removeAdminEmailAction(email: string) {
-  if (!(await isOwner(await requireAdmin()))) return;
+  const who = await requireAdmin();
   await db.removeAdminEmail(email);
+  await auditAdmin(who, 'legacy_access_deleted', email);
   revalidatePath('/admin/access');
 }
 
-/** Sign out. The one action without requireAdmin(): it only ever removes access. */
+/** Sign out: the session cookie goes. (Behind requireAdmin() like every action: a dead session is sent to the sign-in page anyway.) */
 export async function signOutAction() {
+  await requireAdmin();
   (await cookies()).set(SESSION_COOKIE, '', { httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 0 });
   redirect('/admin/sign-in');
 }
 
-/** Owners: end every admin session on every device (a lost phone, a shared computer), this one too. */
+/** End every admin session on every device (a lost phone, a shared computer), this one too. */
 export async function signOutEverywhereAction() {
-  if (!(await isOwner(await requireAdmin()))) return;
+  const who = await requireAdmin();
   await db.signOutEverywhere();
+  await auditAdmin(who, 'sign_out_everywhere', 'all sessions');
   await signOutAction();
 }
 
 /* ------------------------------------------------------------------ company */
-/** Admin → Company: email, WhatsApp, social links, legal details (lib/company.ts checks them).
- *  Owners only: the WhatsApp number is where every customer chat goes, so an added admin can't
- *  redirect it. Every page re-renders with the new details on its next visit. */
+/** Admin → Company: email, WhatsApp, social links, legal details (lib/company.ts checks them). Every admin may save; the
+ *  change is audited (the WhatsApp number is where every customer chat goes). Every page re-renders with the new details on its next visit. */
 export async function saveCompanyAction(_: FormState, f: FormData): Promise<FormState> {
   const who = await requireAdmin();
-  if (!(await isOwner(who))) return { error: 'Only the owners can change the company details.' };
   const r = companyFromForm(f);
   if ('error' in r) return { error: r.error };
   await db.saveCompany(r.company);
+  await auditAdmin(who, 'company_saved', 'company', { whatsapp: r.company.whatsapp, email: r.company.email });
   updateTag('company');
   revalidatePath('/admin/company');
   return { ok: 'Saved. Every page shows the new details on its next visit.' };

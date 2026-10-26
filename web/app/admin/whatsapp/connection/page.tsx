@@ -1,6 +1,6 @@
-import { isOwner, requireAdmin } from '@/lib/admin/auth';
+import { requireAdmin } from '@/lib/admin/auth';
 import { bot } from '@/lib/admin/bot';
-import { ActionForm, Refresh, Submit } from '../../ui';
+import { ActionForm, ConfirmSubmit, Refresh, Submit } from '../../ui';
 import { logoutWhatsAppAction, pairWhatsAppAction } from '../actions';
 
 export const dynamic = 'force-dynamic';
@@ -8,10 +8,10 @@ export const dynamic = 'force-dynamic';
 const number = (jid: string | null) => (jid ? `+${jid.split('@')[0].split(':')[0]}` : 'this number');
 
 /** Admin → WhatsApp → Connection: which WhatsApp the bot answers on. With WhatsApp Web (the
- *  gateway, WA_TRANSPORT=baileys) an owner links the bot's number here by QR or by code. */
+ *  gateway, WA_TRANSPORT=baileys) any admin links the bot's number here by QR or by code (audited). */
 export default async function AdminWhatsAppConnection() {
-  const who = await requireAdmin();                // each page checks too: a layout can be skipped
-  const [b, owner] = await Promise.all([bot(), isOwner(who)]);
+  await requireAdmin();                            // each page checks too: a layout can be skipped
+  const b = await bot();
   // Promise.resolve().then: `next dev`'s BOT stub throws synchronously when the bot isn't running
   const link = b ? await Promise.resolve().then(() => b.whatsapp()).catch(() => null) : null;
   const linked = link?.mode === 'baileys' && link.reachable && link.connected;
@@ -28,16 +28,14 @@ export default async function AdminWhatsAppConnection() {
         : link.connected ? (
           <>
             <p className="admin-lead">The bot answers on {number(link.me)}{link.since ? `, linked since ${link.since.slice(0, 16).replace('T', ' ')} UTC` : ''}. Clients&rsquo; messages reach it through WhatsApp Web.</p>
-            {owner && (
-              <ActionForm action={logoutWhatsAppAction}>
-                <Submit className="btn btn-ghost btn-sm btn-danger" pending="…">Log out (to link another number)</Submit>
-              </ActionForm>
-            )}
+            <ActionForm action={logoutWhatsAppAction}>
+              <ConfirmSubmit message="Log the bot out of WhatsApp? It stops answering until someone scans a new QR code.">Log out (to link another number)</ConfirmSubmit>
+            </ActionForm>
           </>
         ) : (
           <>
             <Refresh />
-            {!owner ? <p className="admin-lead">Not linked. An owner links the bot&rsquo;s number here.</p> : (
+            {(
               <>
                 <p className="admin-lead">Not linked. On the bot&rsquo;s phone:</p>
                 <div className="wa-qr">

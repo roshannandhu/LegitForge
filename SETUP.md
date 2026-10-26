@@ -102,7 +102,7 @@ sent to the Worker so every lead appears in `/admin`.
 | `TELEGRAM_BOT_TOKEN` | Team alert bot (@BotFather) | n8n credentials |
 | Supabase database password | Postgres login | Password manager + n8n credentials |
 | `N8N_SHARED_KEY`, `N8N_CALLBACK_SECRET` | Worker ↔ n8n authentication | GitHub Actions secret → Cloudflare, and n8n |
-| `TEAM_WHATSAPP` | The team's own WhatsApp numbers (bot alerts) | Bot Worker secret |
+| `TEAM_WHATSAPP` | No longer used: WhatsApp staff are the active members of Admin → Team, matched by the sender's WhatsApp number | -- |
 | `SUPABASE_SECRET_KEY` | Supabase secret API key (`sb_secret_…`) | Bot Worker secret |
 | `GROQ_API_KEY`, `GEMINI_API_KEY` | AI providers for the bot | Bot Worker secret |
 
@@ -176,7 +176,7 @@ change, and is recommended before real client traffic.
    `web/bot/wrangler.jsonc` still exist.
 4. Deploy (`npx wrangler deploy -c bot/wrangler.jsonc` from `web/`, or the GitHub workflow), then
    set the secrets: `npx wrangler secret put <NAME> -c bot/wrangler.jsonc` for WA_ACCESS_TOKEN,
-   WA_APP_SECRET, WA_VERIFY_TOKEN, TEAM_WHATSAPP (your two numbers, digits, comma-separated),
+   WA_APP_SECRET, WA_VERIFY_TOKEN,
    SUPABASE_SECRET_KEY, GROQ_API_KEY, GEMINI_API_KEY.
 5. Meta → WhatsApp → Configuration: callback URL
    `https://legitforge-bot.roshannandhu1100.workers.dev/webhook`, the verify token, subscribe to
@@ -187,7 +187,7 @@ change, and is recommended before real client traffic.
    "New Legit Forge enquiry {{1}}: {{2}}. Reply to this message to answer." And a **utility**
    template `project_update`, English, body e.g. "Hi {{1}}, an update on your project from Legit
    Forge: {{2}}" (for "#CODE update: …" after a client's 24-hour window).
-   Then Admin → Team → WhatsApp alerts: add each team number (as in TEAM_WHATSAPP) and tick the
+   Then Admin → Team → WhatsApp alerts: set each member's services and status for the alerts (only active Team members are alerted) and tick the
    services they should hear about first; the others get each enquiry 10 minutes later.
    Phase 5 templates (Meta refuses bodies that are mostly variables or end with one): **utility**
    `call_reminder` ("Hi {{1}}, this is a reminder from Legit Forge: {{2}} Reply here if you need
@@ -244,7 +244,7 @@ change, and is recommended before real client traffic.
       `node -e "const c=require('crypto'),fs=require('fs'),cp=require('child_process');const d='E:/IMP PROJECT 2/legit forge/web/gateway/';const s=c.randomBytes(24).toString('hex');fs.writeFileSync(d+'.env',fs.readFileSync(d+'.env.example','utf8').replace(/^WA_APP_SECRET=.*/m,'WA_APP_SECRET='+s));cp.execSync('clip',{input:s});console.log('Saved')"`
       Paste it as the bot's secret `WA_APP_SECRET` (Cloudflare → Workers & Pages → legitforge-bot →
       Settings → Variables and Secrets → Add → Secret). Also add `SUPABASE_SECRET_KEY`,
-      `TEAM_WHATSAPP` and, recommended, `GROQ_API_KEY` and `GEMINI_API_KEY` there.
+      and, recommended, `GROQ_API_KEY` and `GEMINI_API_KEY` there.
    b. Supabase → SQL editor: run `bot/supabase/009_gateway.sql` (the login's table).
    c. Render (free): sign up with GitHub → New → Web Service → `roshannandhu/LegitForge`, branch
       `main-exh9xw`, Root Directory `web/gateway`, Build `npm install`, Start `npm start`, Instance

@@ -1,6 +1,6 @@
 import { requireAdmin } from '@/lib/admin/auth';
 import { listMembers } from '@/lib/admin/db';
-import { createMemberAction, importTeamAction, moveMemberAction, publishMemberAction } from '../actions';
+import { createMemberAction, importTeamAction, moveMemberAction, publishMemberAction, activateMemberAction } from '../actions';
 import { ActionForm, Submit } from '../ui';
 import { BotAlerts } from './bot-alerts';
 
@@ -12,7 +12,8 @@ export default async function AdminTeam() {
       <h1 className="type-h2">Team</h1>
       <p className="admin-lead">
         Everyone on the team pages and ID cards, in this order. A new person stays hidden until you fill in their
-        profile and choose “Show on site”.
+        profile and choose “Show on site”. This list is also who can use WhatsApp as staff (only after the person verifies
+        their number) and who can sign in to this admin (with the Google account on their record).
       </p>
       {rows.length === 0 ? (
         <div className="admin-empty">
@@ -30,7 +31,7 @@ export default async function AdminTeam() {
           <h2 id="people-h" className="type-h3">People</h2>
           <div className="admin-table-wrap team-table">
             <table className="admin-table is-stacked">
-              <thead><tr><th>Order</th><th>Card</th><th>Person</th><th>Photo</th><th>WhatsApp Alert</th><th>Status</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Order</th><th>Card</th><th>Person</th><th>Photo</th><th>WhatsApp Alert</th><th>Staff Access</th><th>Website</th><th>Actions</th></tr></thead>
               <tbody>
                 {rows.map((m, i) => (
                   <tr key={m.id}>
@@ -41,19 +42,39 @@ export default async function AdminTeam() {
                       </div>
                     </td>
                     <td className="num" data-label="Card">{m.id_code}</td>
-                    <td><div className="admin-cell"><a className="text-link" href={`/admin/team/${m.id}`}>{m.name}</a><span className="muted">{m.role}</span></div></td>
+                    <td>
+                      <div className="admin-cell">
+                        <a className="text-link" href={`/admin/team/${m.id}`}>{m.name}</a>
+                        <span className="muted">{m.role}</span>
+                      </div>
+                    </td>
                     <td data-label="Photo"><span className="muted">{m.photo_key ? 'Photo' : 'Monogram'}</span></td>
                     <td data-label="WhatsApp Alert">
                       {m.whatsapp ? (
                         <div className="admin-cell">
                           <span className="mono" style={{ fontSize: '13px' }}>+{m.whatsapp}</span>
-                          <span className="pill is-on" style={{ fontSize: '11px', padding: '1px 6px' }}>Alerts on</span>
                         </div>
                       ) : (
                         <span className="pill" style={{ color: 'var(--amber, #f59e0b)', borderColor: 'var(--amber, #f59e0b)' }}>Incomplete</span>
                       )}
                     </td>
-                    <td data-label="Status"><span className={`pill${m.is_published ? ' is-on' : ''}`}>{m.is_published ? 'On the site' : 'Hidden'}</span></td>
+                    <td data-label="Staff Access">
+                      <div className="admin-cell">
+                        <form action={activateMemberAction.bind(null, m.id, !(m.is_active ?? 1))}>
+                          <button className={`btn btn-ghost btn-sm pill${(m.is_active ?? 1) ? ' is-on' : ''}`} style={{ fontSize: '11px', padding: '1px 6px' }}>
+                            {(m.is_active ?? 1) ? '✅ Authorized' : '⏸️ Deactivated'}
+                          </button>
+                        </form>
+                        <span className="muted" style={{ fontSize: '11px' }}>
+                          {(m.is_active ?? 1) ? 'Deactivating clears their WhatsApp verification and Google link: they verify again if reactivated.'
+                            : 'WhatsApp verification and Google link cleared: they verify again once reactivated.'}
+                        </span>
+                        <span className="muted" style={{ fontSize: '11px' }}>
+                          Admin sign-in: {!m.google_email ? 'no Google account' : m.google_sub ? `linked ${m.google_linked_at?.slice(0, 10)}` : 'pending first sign-in'}
+                        </span>
+                      </div>
+                    </td>
+                    <td data-label="Website"><span className={`pill${m.is_published ? ' is-on' : ''}`}>{m.is_published ? 'On the site' : 'Hidden'}</span></td>
                     <td>
                       {!m.is_published && !m.bio ? (
                         <a className="btn btn-ghost btn-sm" href={`/admin/team/${m.id}`}>Fill in profile</a>
@@ -83,7 +104,7 @@ export default async function AdminTeam() {
         </section>
         </>
       )}
-      <BotAlerts />
+      <BotAlerts members={rows} />
     </>
   );
 }

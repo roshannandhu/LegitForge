@@ -86,7 +86,7 @@ export default function ChatPanel({ url, open, onClose }: { url: string; open: b
     setLines((old) => [...old, { id: temp, at: new Date().toISOString(), mine: true, body: 'text' in message ? message.text : message.reply.title, options: [] }]);
     try {
       const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: session.current, ...message }) });
-      const b = (await r.json().catch(() => ({}))) as { id?: string; error?: string; erased?: boolean; notice?: string };
+      const b = (await r.json().catch(() => ({}))) as { id?: string; error?: string; retryAfter?: number; erased?: boolean; notice?: string };
       if (r.ok && b.erased) {                                // DELETE MY DATA: nothing of this chat is kept, here either
         session.current = sessionId(true);
         after.current = '';
@@ -100,7 +100,7 @@ export default function ChatPanel({ url, open, onClose }: { url: string; open: b
         return;
       }
       setError(b.error === 'busy' ? { text: 'The chat is busy right now.', whatsapp: true }
-        : b.error === 'rate-limited' ? { text: 'Too many messages at once: please wait a minute.' }
+        : b.error === 'rate-limited' ? (b.retryAfter ? { text: 'You’ve sent a lot of messages this hour. Please try again later.', whatsapp: true } : { text: 'Too many messages at once: please wait a minute.' })
         : b.error === 'old-button' ? { text: 'That choice is no longer open: please type your answer.' }
         : { text: 'That did not go through. Please try again.' });
     } catch { setError({ text: 'You seem to be offline. Please try again.' }); }

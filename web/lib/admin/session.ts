@@ -1,3 +1,5 @@
+import { linkedTeamMember } from './team-access';
+
 /** Session cryptography and live access checks, independent of Next's request context. */
 export const SESSION_HOURS = 12;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -24,11 +26,13 @@ export async function readSession(value: string | undefined, secret: string | un
   } catch { return null; }
 }
 
-export async function authorizedSession(db: D1Database, value: string | undefined, secret: string | undefined, owners: readonly string[], now = Date.now()) {
+/** The signed-in email while it is still allowed, else null. Checked on EVERY request: a break-glass email (`breakGlass`, the ADMIN_EMAILS
+ *  secret), or an ACTIVE Admin → Team member whose Google account was linked before this cookie was issued, so deactivating, deleting or re-pointing a member ends it at once. */
+export async function authorizedSession(db: D1Database, value: string | undefined, secret: string | undefined, breakGlass: readonly string[], now = Date.now()) {
   const session = await readSession(value, secret, now);
   if (!session) return null;
   const after = (await db.prepare('SELECT sessions_after FROM admin_security WHERE id = 1').first<number>('sessions_after')) ?? 0;
   if (session.issued <= after) return null;
-  if (owners.includes(session.email)) return session.email;
-  return await db.prepare('SELECT 1 FROM admin_emails WHERE email = ?').bind(session.email).first() ? session.email : null;
+  if (breakGlass.includes(session.email)) return session.email;
+  return (await linkedTeamMember(db, session.email, session.issued)) ? session.email : null;
 }

@@ -4,10 +4,12 @@
  *  (requireAdmin); every call here is bounded. */
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { clip, clock, embed, gatewayBase, gatewayCall, q, sb, sbCount, vec, viaGateway, type Env } from './io';
+import { clip, clock, embed, gatewayBase, gatewayCall, gatewayStale, q, sb, sbCount, vec, viaGateway, type Env } from './io';
 import { LANGS, type Lang } from './text';
 import { flushOut, generalise, newVersion, relay, supersedeNear, webChat, withRun, type Contact } from './worker';
 import { MONEY } from './text';
+import { getActiveSession, type DevSession, type DevTask } from './dev-bridge';
+import { listStaff } from '../lib/staff-verification';
 
 export type Speaker = 'client' | 'bot' | 'team' | 'alert';
 export interface ChatLine { at: string; who: Speaker; body: string }
@@ -46,6 +48,8 @@ export interface Monitor {
 
 type Row = Record<string, unknown>;
 const DAY = 86_400_000, IST = 5.5 * 3_600_000;
+/** A gateway that stopped checking in (a dead tunnel, a stopped service): said so, not as a 530. */
+const offline = (min: number) => `WhatsApp gateway offline — last check-in ${min} min ago. Start it (Render, or start.cmd on the laptop); it reconnects by itself.`;
 const ANSWER_COLS = 'id,question_en,answer_en,status,source,wins,translations_ok,created_at,version,supersedes,review_at,decided_by,decided_at';
 const NO_MONEY = 'The bot never sends an answer with prices, amounts, percentages or long numbers (those are the team’s to give): leave this one to the team, or write it without them.';
 const KEY = (s: string) => s.trim().toLowerCase().replace(/[?.!\s]+$/, '');
@@ -84,6 +88,8 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
    *  not, and the QR to scan while not). Admin → WhatsApp → Connection. */
   async whatsapp(): Promise<WhatsAppLink> {
     if (!viaGateway(this.env)) return { mode: 'cloud' };
+    const stale = await gatewayStale(this.env);
+    if (stale !== null) return { mode: 'baileys', reachable: false, error: offline(stale) };
     if (!(await gatewayBase(this.env))) return { mode: 'baileys', reachable: false, error: 'The gateway has not connected yet: start it (Render, or start.cmd on the laptop); it tells the bot its address by itself (SETUP.md step 13).' };
     try {
       const { status, data } = await gatewayCall(this.env, 'GET', '/status');
@@ -96,6 +102,8 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
    *  number), or unlink it (a new QR follows). Owners only (the website checks). */
   async whatsappAdmin(action: 'pair' | 'logout', phone?: string): Promise<{ ok: true; code?: string } | { error: string }> {
     if (!viaGateway(this.env)) return { error: 'WhatsApp uses the Cloud API here: nothing to link.' };
+    const stale = await gatewayStale(this.env);
+    if (stale !== null) return { error: offline(stale) };
     if (!(await gatewayBase(this.env))) return { error: 'The gateway has not connected yet: start it first.' };
     const { status, data } = await gatewayCall(this.env, 'POST', '/admin', { action, phone }).catch(() => ({ status: 0, data: {} as Record<string, unknown> }));
     if (status === 200) return { ok: true, ...(data.code ? { code: String(data.code) } : {}) };
@@ -175,7 +183,7 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
       env.DB.prepare("SELECT key, n, at FROM bot_limits WHERE key LIKE 'beat:%'").all<{ key: string; n: number; at: number }>().then((r) => r.results).catch(() => []),
       env.DB.prepare("SELECT COALESCE(SUM(created_at >= date('now')), 0) AS today, COUNT(*) AS month FROM leads WHERE source = 'whatsapp' AND created_at > datetime('now', '-30 days')")
         .first<{ today: number; month: number }>().catch(() => null),
-      viaGateway(env) ? gatewayBase(env).catch(() => null) : Promise.resolve(null),
+      viaGateway(env) ? gatewayBase(env, true).catch(() => null) : Promise.resolve(null),
       env.DB.prepare("SELECT value FROM bot_settings WHERE key = 'gateway_seen'").first<{ value: string }>().catch(() => null),
     ]);
     const host = base ? new URL(base).hostname : '';
@@ -216,8 +224,7 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
     } catch (e) { store = { ok: false, error: `Supabase did not answer: ${clip(String(e), 160)}` }; }
     const aiRows = env.DB ? (await env.DB.prepare("SELECT provider FROM ai_keys WHERE is_active = 1 AND (cooldown_until IS NULL OR datetime(cooldown_until) <= datetime('now'))").all<{ provider: string }>().catch(() => ({ results: [] }))).results : [];
     const vaultProviders = [...new Set(aiRows.map((r) => r.provider))];
-    const teamRows = env.DB ? (await env.DB.prepare("SELECT whatsapp FROM bot_team").all<{ whatsapp: string }>().catch(() => ({ results: [] }))).results : [];
-    const allTeam = new Set([...(env.TEAM_WHATSAPP || '').split(',').map((s) => s.replace(/[\s+]/g, '')).filter(Boolean), ...teamRows.map((r) => r.whatsapp)]);
+    const staff = env.DB ? await listStaff(env.DB) : [];                           // the verified team: the only people alerted
     return {
       transport: viaGateway(env) ? 'baileys' : 'cloud', link, beats: seen, gateway,
       keys: {
@@ -228,7 +235,7 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
         metaToken: !!env.WA_ACCESS_TOKEN,
       },
       vault: { keys: aiRows.length, providers: vaultProviders },
-      team: allTeam.size,
+      team: staff.length,
       leads: { today: leads?.today ?? 0, month: leads?.month ?? 0 }, store,
     };
   }
@@ -259,6 +266,25 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
     let [c] = await sb<Contact>(this.env, 'GET', `contacts?lead_id=eq.${q(leadId)}`);
     if (!c) [c] = await sb<Contact>(this.env, 'GET', `contacts?fields->prev_leads=cs.${q(JSON.stringify([leadId]))}`);
     return c;
+  }
+
+  /** A lead's removal must preserve the customer's shared chat and other projects. */
+  async deleteLead(leadId: string): Promise<{ ok: true } | { error: string }> {
+    try {
+      const [c] = await sb<Contact>(this.env, 'GET', `contacts?lead_id=eq.${q(leadId)}`);
+      if (c) {
+        const until = new Date(clock.now() + 45_000).toISOString();
+        const [mine] = await sb<Contact>(this.env, 'PATCH', `contacts?wa_id=eq.${q(c.wa_id)}&or=(busy_until.is.null,busy_until.lt.${new Date(clock.now()).toISOString()})`, { busy_until: until });
+        if (!mine) return { error: 'The conversation is busy. Retry scoped deletion shortly.' };
+        await sb(this.env, 'PATCH', `contacts?wa_id=eq.${q(c.wa_id)}&busy_until=eq.${q(until)}`, {
+          fields: { ...mine.fields, lead_gone: true }, busy_until: null,
+        }, 'return=minimal');
+      }
+      await sb(this.env, 'DELETE', `alerts?lead_id=eq.${q(leadId)}`, undefined, 'return=minimal');
+      return { ok: true };
+    } catch {
+      return { error: 'Scoped cleanup failed. The shared conversation was preserved; retry deletion.' };
+    }
   }
 
   /** What the bot knows (newest first), optionally one status. */
@@ -355,5 +381,92 @@ export class BotAdmin extends WorkerEntrypoint<Env> {
       top: [...tally.values()].sort((a, b) => b.count - a.count).slice(0, 10),
       answers: { approved, pending, rejected },
     };
+  }
+
+  /** Developer Bridge state, runner heartbeat, and recent tasks for Admin Dashboard overview. */
+  async devBridge(): Promise<{ session: DevSession | null; recentTasks: DevTask[]; runnerHeartbeat: { at: string; hostname?: string; status?: string } | null; runnerOnline: boolean }> {
+    const now = clock.now();
+    const session = await getActiveSession(this.env, now).catch(() => null);
+    let recentTasks: DevTask[] = [];
+    try {
+      const rows = await sb<{ key: string; value: string }>(this.env, 'GET', 'settings?key=like.dev_task_%&order=updated_at.desc&limit=5&select=key,value');
+      recentTasks = rows.map((r) => {
+        try {
+          return typeof r.value === 'string' ? JSON.parse(r.value) : r.value;
+        } catch {
+          return null;
+        }
+      }).filter((t): t is DevTask => !!t);
+    } catch {}
+
+    let runnerHeartbeat: { at: string; hostname?: string; status?: string } | null = null;
+    let runnerOnline = false;
+    try {
+      const [hbRow] = await sb<{ value: string }>(this.env, 'GET', 'settings?key=eq.dev_runner_heartbeat&select=value');
+      if (hbRow?.value) {
+        runnerHeartbeat = typeof hbRow.value === 'string' ? JSON.parse(hbRow.value) : hbRow.value;
+        if (runnerHeartbeat?.at && now - Date.parse(runnerHeartbeat.at) < 90_000) {
+          runnerOnline = true;
+        }
+      }
+    } catch {}
+
+    return { session, recentTasks, runnerHeartbeat, runnerOnline };
+  }
+
+  /** Toggle Developer Mode from Admin dashboard. */
+  async setDeveloperMode(action: 'on' | 'off', by: string): Promise<{ ok: true; status: 'on' | 'off' } | { error: string }> {
+    const now = clock.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    if (action === 'on') {
+      const session: DevSession = {
+        status: 'on',
+        activated_at: iso(now),
+        expires_at: iso(now + 60 * 60 * 1000),
+        activated_by: by,
+      };
+      await sb(this.env, 'POST', 'settings?on_conflict=key', {
+        key: 'dev_session',
+        value: JSON.stringify(session),
+        updated_at: iso(now),
+      }, 'resolution=merge-duplicates,return=minimal');
+      return { ok: true, status: 'on' };
+    } else {
+      const session: DevSession = {
+        status: 'off',
+        activated_at: '',
+        expires_at: iso(now),
+        activated_by: '',
+        stopped_at: iso(now),
+        stopped_by: by,
+      };
+      await sb(this.env, 'POST', 'settings?on_conflict=key', {
+        key: 'dev_session',
+        value: JSON.stringify(session),
+        updated_at: iso(now),
+      }, 'resolution=merge-duplicates,return=minimal');
+
+      // Cancel any queued tasks
+      try {
+        const pending = await sb<{ key: string; value: string }>(this.env, 'GET', 'settings?key=like.dev_task_%&select=key,value&limit=20');
+        for (const row of pending) {
+          try {
+            const task = (typeof row.value === 'string' ? JSON.parse(row.value) : row.value) as DevTask;
+            if (task.status === 'queued' || task.status === 'investigating') {
+              task.status = 'cancelled';
+              task.cancelled_at = iso(now);
+              task.cancelled_reason = 'Cancelled by Admin kill switch';
+              await sb(this.env, 'POST', 'settings?on_conflict=key', {
+                key: row.key,
+                value: JSON.stringify(task),
+                updated_at: iso(now),
+              }, 'resolution=merge-duplicates,return=minimal');
+            }
+          } catch {}
+        }
+      } catch {}
+
+      return { ok: true, status: 'off' };
+    }
   }
 }

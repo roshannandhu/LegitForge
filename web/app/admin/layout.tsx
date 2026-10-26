@@ -17,6 +17,7 @@ const NAV = [
   { href: '/admin', label: 'Overview', exact: true },
   { href: '/admin/leads', label: 'Leads' },
   { href: '/admin/whatsapp', label: 'WhatsApp' },
+  { href: '/admin/business', label: 'Business OS' },
   { href: '/admin/projects', label: 'Projects' },
   { href: '/admin/team', label: 'Team' },
   { href: '/admin/testimonials', label: 'Testimonials' },

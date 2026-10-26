@@ -96,14 +96,15 @@ export const PROJECTS: {
 ];
 
 /* ---------------------------------------------------------------- team §6.8 */
-/** photo: a square-ish portrait in public/team/, e.g. '/team/member-one.jpg' (about 800px,
+/** shipped: empty in this fallback (no invented metric); the cards hide the line until D1 gives a real count.
+ *  photo: a square-ish portrait in public/team/, e.g. '/team/member-one.jpg' (about 800px,
  *  same origin). Empty shows the monogram. It appears on every card layer (2D, flip, 3D). */
 export const TEAM: { slug: string; idCode: string; name: string; role: string; initials: string;
   photo: string; skills: string[]; shipped: string; favorite: string; building?: string }[] = [
   { slug: 'member-one', idCode: 'LF-001', name: 'Roshan Raj M', role: 'AI & ML Engineering', initials: 'RR', photo: '',
-    skills: ['AI & ML', 'Next.js', 'Cloudflare', 'Python'], shipped: '12+', favorite: 'AI Automation Workflows', building: 'an AI WhatsApp assistant' },
+    skills: ['AI & ML', 'Next.js', 'Cloudflare', 'Python'], shipped: '', favorite: 'AI Automation Workflows', building: 'an AI WhatsApp assistant' },
   { slug: 'member-two', idCode: 'LF-002', name: 'Midhun Vijay PK', role: 'Full Stack Developer', initials: 'MV', photo: '',
-    skills: ['Full Stack', 'WhatsApp Cloud API', 'n8n', 'PostgreSQL'], shipped: '15+', favorite: 'Quotation & Warranty Systems', building: 'a WhatsApp order bot' },
+    skills: ['Full Stack', 'WhatsApp Cloud API', 'n8n', 'PostgreSQL'], shipped: '', favorite: 'Quotation & Warranty Systems', building: 'a WhatsApp order bot' },
 ];
 
 /* ------------------------------------------------------ hallmarks §6.9/§18.6 */

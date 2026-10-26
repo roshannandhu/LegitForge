@@ -1,8 +1,11 @@
-import { isOwner, requireAdmin } from '@/lib/admin/auth';
+import { requireAdmin } from '@/lib/admin/auth';
 import { bot, dashboard, type Count, type FeedLine } from '@/lib/admin/bot';
 import { replyStats } from '@/lib/admin/lead-delivery';
 import { Refresh } from '../ui';
 import { istTime, stages, worstOf, type State } from '@/lib/admin/wa-live';
+import { adminDb } from '@/lib/admin/db';
+import { listStaff } from '@/lib/staff-verification';
+import { toggleDeveloperModeAction } from './actions';
 
 const STEPS: [string, string][] = [
   ['start', 'Said hello'], ['returning', 'Came back'], ['service', 'Choosing a service'], ['language', 'Choosing a language'],
@@ -26,9 +29,15 @@ function Breakdown({ title, rows }: { title: string; rows: Count[] }) {
 /** Admin → WhatsApp Command Center: Real-time operational monitoring, multi-stage health,
  *  customer pipeline funnel, live conversation feed with human takeover, and business analytics. */
 export default async function AdminWhatsApp() {
-  const who = await requireAdmin();
-  const [d, stats, b, owner] = await Promise.all([dashboard(90), replyStats(), bot(), isOwner(who)]);
-  const [m, ins] = b ? await Promise.all([Promise.resolve().then(() => b.monitor()).catch(() => null), Promise.resolve().then(() => b.insights(30)).catch(() => null)]) : [null, null];
+  await requireAdmin();
+  const [d, stats, b, staff] = await Promise.all([
+    dashboard(90), replyStats(), bot(), adminDb().then(listStaff).catch(() => []),
+  ]);
+  const [m, ins, dev] = b ? await Promise.all([
+    Promise.resolve().then(() => b.monitor()).catch(() => null),
+    Promise.resolve().then(() => b.insights(30)).catch(() => null),
+    Promise.resolve().then(() => b.devBridge()).catch(() => null),
+  ]) : [null, null, null];
   const now = Date.now();
   const flow = m ? stages(m, now) : null;
   const worst = worstOf(flow);
@@ -86,7 +95,7 @@ export default async function AdminWhatsApp() {
       {m?.link.mode === 'baileys' && m.link.reachable && !m.link.connected && (
         <section className="admin-section wa-link" aria-labelledby="qr-h">
           <h2 id="qr-h" className="type-h3">Link the bot’s WhatsApp</h2>
-          {!owner ? <p className="admin-lead">An owner links the bot’s number (Connection).</p> : (
+          {(
             <div className="wa-qr">
               {m.link.qr ? <img src={m.link.qr} alt="QR code to link the bot's WhatsApp number" width={240} height={240} /> : <p className="muted">Waiting for a QR from WhatsApp…</p>}
               <p className="admin-lead">On the bot’s phone: WhatsApp → Settings → Linked devices → Link a device, and scan this. It changes every few seconds; this page follows. No second screen? <a className="text-link" href="/admin/whatsapp/connection">Link with a pairing code</a>.</p>
@@ -240,6 +249,85 @@ export default async function AdminWhatsApp() {
             Open questions needing team answer: {ins.open} · Approved knowledge entries: {ins.answers.approved} ({ins.answers.pending} pending review).
           </p>
         )}
+      </section>
+
+      {/* Developer Bridge Status Card */}
+      <section className="admin-section" aria-labelledby="dev-bridge-h">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+          <div>
+            <h2 id="dev-bridge-h" className="type-h3" style={{ margin: 0 }}>Antigravity AI Developer Bridge</h2>
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: '13px' }}>
+              Private WhatsApp developer control &amp; diagnostics (the safe commands, for the {staff.length} verified team member{staff.length === 1 ? '' : 's'} · <a className="text-link" href="/admin/team">Verify people in Team</a>)
+            </p>
+          </div>
+          <span className={`pill ${dev?.session?.status === 'on' ? 'is-hot' : ''}`}>
+            {dev?.session?.status === 'on' ? '🟢 Developer Mode: ACTIVE' : '⚪ Developer Mode: OFF (Standby)'}
+          </span>
+        </div>
+
+        <div className="admin-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px' }}>
+            <div>
+              <strong style={{ display: 'block', fontSize: '13px', color: 'var(--text-muted)' }}>SESSION STATUS</strong>
+              <span style={{ fontSize: '15px', fontWeight: 600 }}>
+                {dev?.session?.status === 'on' ? `Active (until ${istTime(dev.session.expires_at)} IST)` : 'Inactive / Standby'}
+              </span>
+            </div>
+            <div>
+              <strong style={{ display: 'block', fontSize: '13px', color: 'var(--text-muted)' }}>LAPTOP BRIDGE RUNNER</strong>
+              <span style={{ fontSize: '15px', fontWeight: 600, color: dev?.runnerOnline ? '#10b981' : '#9ca3af' }}>
+                {dev?.runnerOnline ? `🟢 Connected (${dev.runnerHeartbeat?.hostname || 'Laptop'})` : '⚪ Standby / Offline'}
+              </span>
+            </div>
+            <div>
+              <strong style={{ display: 'block', fontSize: '13px', color: 'var(--text-muted)' }}>CUSTOMER CHATBOT PLANE</strong>
+              <span style={{ fontSize: '15px', fontWeight: 600, color: '#10b981' }}>
+                Operational 24/7 (Independent)
+              </span>
+            </div>
+            <div>
+              <strong style={{ display: 'block', fontSize: '13px', color: 'var(--text-muted)' }}>SAFETY GUARDRAILS</strong>
+              <span style={{ fontSize: '13px', color: 'var(--text)' }}>
+                No skip-permissions · PII redacted · No auto-deploy
+              </span>
+            </div>
+          </div>
+
+          {(
+            <div style={{ display: 'flex', gap: '8px', borderTop: '1px solid var(--border)', paddingTop: '12px', marginTop: '4px' }}>
+              <form action={toggleDeveloperModeAction.bind(null, 'on')}>
+                <button type="submit" className="btn btn-sm btn-primary" disabled={dev?.session?.status === 'on'}>
+                  Activate 60m Session (/dev on)
+                </button>
+              </form>
+              <form action={toggleDeveloperModeAction.bind(null, 'off')}>
+                <button type="submit" className="btn btn-sm btn-ghost" style={{ color: '#ef4444' }} disabled={dev?.session?.status !== 'on'}>
+                  Kill Switch (/dev off)
+                </button>
+              </form>
+            </div>
+          )}
+
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: '12px', marginTop: '4px' }}>
+            <strong style={{ fontSize: '13px', display: 'block', marginBottom: '6px' }}>Available WhatsApp Developer Commands:</strong>
+            <p className="muted" style={{ fontSize: '13px', margin: 0 }}>
+              <code>/dev on</code> (start 60m session) · <code>/dev off</code> (immediate kill switch) · <code>/dev status</code> (check state) · <code>/dev test</code> (local test suite) · <code>/dev analyze &lt;query&gt;</code> (read-only diagnostics) · <code>/dev fix &lt;task&gt;</code> (scoped local edits)
+            </p>
+          </div>
+
+          {dev?.recentTasks && dev.recentTasks.length > 0 && (
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: '12px', marginTop: '4px' }}>
+              <strong style={{ fontSize: '13px', display: 'block', marginBottom: '8px' }}>Recent Developer Tasks:</strong>
+              <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {dev.recentTasks.map((t) => (
+                  <li key={t.id}>
+                    <code>[{t.id}]</code> <strong>{t.type.toUpperCase()}</strong>: <span className="muted">{t.status}</span> {t.query && `(${t.query})`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
       </section>
     </>
   );

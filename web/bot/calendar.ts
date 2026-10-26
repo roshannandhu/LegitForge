@@ -50,7 +50,7 @@ export function openSlots(now: number, busy: { start: number; end: number }[], m
  *  working day, within 14 days (a website chat can send any button id it likes). */
 export function offerable(start: number, now: number): boolean {
   const { days, from, to } = SITE.hours, d = new Date(start + IST), mins = d.getUTCHours() * 60 + d.getUTCMinutes();
-  return Number.isFinite(start) && start % SLOT === 0 && start <= now + 15 * 86_400_000 && (days as readonly number[]).includes(d.getUTCDay())
+  return Number.isFinite(start) && Number.isFinite(now) && start >= now + 2 * 3_600_000 && start % SLOT === 0 && start <= now + 14 * 86_400_000 && (days as readonly number[]).includes(d.getUTCDay())
     && mins >= from * 60 && mins + SLOT / 60_000 <= to * 60;
 }
 
@@ -106,6 +106,7 @@ export async function callEvent(env: Env, id: string): Promise<{ start: number }
 /** The call as a calendar event (a Meet link when `meet`); 'taken' when the half hour is busy
  *  there, null when it could not be made. `key` names the event, so a retry finds the one it made. */
 export async function bookCall(env: Env, start: number, o: { title: string; description: string; meet: boolean; key: string }) {
+  if (!Number.isFinite(start) || !o.key) return null;
   const access = await token(env);
   if (!access) return null;
   const auth = { authorization: `Bearer ${access}`, 'content-type': 'application/json' }, id = eventId(o.key);
@@ -139,6 +140,25 @@ export async function bookCall(env: Env, start: number, o: { title: string; desc
     console.error('[calendar] booking failed', String(e).slice(0, 200));
     return made();                                                           // a timeout may still have made it
   }
+}
+
+/** Recheck one custom slot without creating an event or claiming it is reserved. */
+export async function callSlotFree(env: Env, start: number): Promise<boolean | null> {
+  if (!Number.isFinite(start)) return null;
+  const access = await token(env);
+  if (!access) return null;
+  count(env);
+  try {
+    const response = await fetch('https://www.googleapis.com/calendar/v3/freeBusy', {
+      method: 'POST', headers: { authorization: `Bearer ${access}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ timeMin: new Date(start).toISOString(), timeMax: new Date(start + SLOT).toISOString(), items: [{ id: env.CALENDAR_ID || 'primary' }] }),
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+    if (!response.ok) return null;
+    const calendar = Object.values(((await response.json()) as { calendars?: Record<string, { busy?: unknown[]; errors?: unknown[] }> }).calendars || {})[0];
+    if (!calendar || calendar.errors?.length || !Array.isArray(calendar.busy)) return null;
+    return calendar.busy.length === 0;
+  } catch { return null; }
 }
 
 /** A booked call taken off the calendar (the client cancelled, or asked for another time). */

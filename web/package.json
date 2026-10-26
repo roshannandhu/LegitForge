@@ -13,7 +13,9 @@
     "cf-typegen": "wrangler types --env-interface CloudflareEnv --include-runtime=false cloudflare-env.d.ts",
     "db:migrate:local": "wrangler d1 migrations apply legitforge --local",
     "db:migrate:remote": "wrangler d1 migrations apply legitforge --remote",
-    "test:backend": "node --import ./tests/runtime.mjs --import tsx --test tests/*.test.ts"
+    "test:backend": "node --import ./tests/runtime.mjs --import tsx --test --test-concurrency=1 tests/*.test.ts",
+    "test:conversational": "node --import ./tests/runtime.mjs --import tsx --test --test-concurrency=1 tests/conversational-agent.test.ts",
+    "dev:bridge": "node --import tsx dev-bridge/runner.mjs"
   },
   "dependencies": {
     "@cloudflare/puppeteer": "^1.4.0",
@@ -30,11 +32,13 @@
     "motion": "^12.43.0",
     "next": "16.3.6",
     "next-themes": "^0.4.6",
+    "pdf-lib": "^1.17.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-icons": "^5.7.0",
     "remark-gfm": "^4.0.1",
-    "three": "^0.186.1"
+    "three": "^0.186.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260925.2",

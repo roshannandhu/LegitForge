@@ -105,6 +105,7 @@ export default async function AdminLeads({ searchParams }: { searchParams: Promi
                     <div className="admin-actions">
                       <form action={markLeadContactedAction.bind(null, l.id)} className="admin-inline"><button className="btn btn-ghost btn-sm">Record contact today</button></form>
                       <form action={deleteLeadAction.bind(null, l.id)} className="admin-inline">
+                        <label className="check"><input type="checkbox" name="confirm_lead" value={l.id} required /> Confirm this lead and its files</label>
                         <ConfirmSubmit message={`Delete the lead from ${l.name ?? 'this person'}? This can't be undone (Export CSV first to keep a copy).`}>Delete</ConfirmSubmit>
                       </form>
                     </div>

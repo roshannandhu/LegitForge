@@ -15,33 +15,44 @@
  *
  *  Durability: inbound messages are stored in Supabase before Meta gets its 200 (Supabase down →
  *  500, Meta retries). A per-contact lock (busy_until) runs one turn at a time. A turn keeps
- *  within the free plan's 50 subrequests and 30 s (io.ts room()): what it can't finish stays
- *  unhandled and the 2-minute cron picks it up. A message that fails part-way is rolled back in
- *  memory and retried; finished ones are marked handled before the state is saved. */
+ *  within the free plan's 50 subrequests and 30 s by stopping new work at 48 calls or 18 s (io.ts
+ *  room()): what it can't finish stays unhandled and the 2-minute cron picks it up. A message
+ *  that fails part-way is rolled back in memory and retried; finished ones are marked handled
+ *  before the state is saved. */
 
 import { isOpenNow, replyDeadline } from '../lib/business-hours';
 import { serviceOfLabel } from '../lib/wa-services';
 import { CHANNEL_SQL } from '../lib/wa-services';
-import { bookCall, calendarOn, callEvent, cancelCall, freeSlots, offerable } from './calendar';
+import { bookCall, calendarOn, callEvent, cancelCall, freeSlots, offerable, openSlots } from './calendar';
 import { CHANNEL_LABEL, channelOf, metaInbound, type Option } from './channels';
 import { inr, paymentLink, rupees } from './pay';
 import {
-  ANSWER_SCHEMA, BACK_ASK, BRIEF_PROMPT, CANCEL_ASK, clearService, COMPLAINT_NO_CONTACT_ASK, DETAILS, LANG_ASK, LOCALE, MENU_ASK, PERSON_ASK, PRICE_ASK, fill, EXTRACT_SCHEMA, FACTS, FIELDS, GREETING_ASK, guessLang,
-  LANG_PROMPT, LANGS, MONEY, NEW_ENQUIRY_ASK, QA_SCHEMA, SERVICES, STATUS_ASK, SUBSTANTIVE_REQUIREMENT, TEXT, TEXT_SCHEMA, TIMELINES,
-  TRANSLATED, TRANSLATIONS_SCHEMA, WAIT_ASK, answerPrompt, extractPrompt, generalisePrompt, langFromText, langName, prefilledService,
-  scriptLang, serviceByKey, serviceFromText, t, tonePrompt, translatePrompt, translationsPrompt,
-  type Field, type Lang, type ServiceKey, type Step,
+  AFFIRM_RE, ANSWER_SCHEMA, BACK_ASK, BEGINNER_BIZ_OPTIONS, BRIEF_PROMPT, CANCEL_ASK, CHANGE_PROJECT_ASK, classifyQuestion, clearService, COMMITMENT_RE, COMPLAINT_NO_CONTACT_ASK, CONTACT_PREF_OPTIONS, CORRECT_REQUIREMENT_RE, DETAILS, DIRECT_LANG_SWITCH, DISCOUNT_RE,
+  fill, EXTRACT_SCHEMA, FACTS, FIELDS, formatBeginnerIntro, formatDiscountResponse, formatPricingExplainer, formatProjectMemory, packageRanges, GREETING_ASK, guessLang, LANG_ASK, LANG_PROMPT, LANGS, LOCALE, MENU_ASK, MONEY, MORE_QUOTE_ASK, NEGATE_RE,
+  NEW_CHOICE_RE, NEW_ENQUIRY_ASK, PERSON_ASK, personReply, PRESENCE_ASK, isPriceAsk, QA_SCHEMA, RECALL_MEMORY_ASK, SAME_CHOICE_RE, SERVICES, STATUS_ASK, SUBSTANTIVE_REQUIREMENT,
+  TEXT, TEXT_SCHEMA, TIMELINES, TRANSLATED, TRANSLATIONS_SCHEMA, URGENT_ASK, WAIT_ASK, answerPrompt, buildContextualAck, extractPrompt, generalisePrompt, langFromText, langName,
+  prefilledService, scriptLang, serviceByKey, serviceFromText, shortInputAck, signagePrice, t, tonePrompt, translatePrompt, translationsPrompt,
+  type Field, type Lang, type QuestionCategory, type ServiceKey, type Step,
 } from './text';
 import {
-  chat, clip, clock, count, embed, flushAi, forgetGateway, gatewayBase, markRead, media, q, redact, room, sb, sbCount, sendButtons, sendHumanText, sendList, sendTemplate, sendText, transcribe,
+  chat, clip, clock, companyWhatsapp, count, embed, flushAi, forgetGateway, gatewayBase, markRead, media, q, redact, room, sb, sbCount, sendButtons, sendHumanText, sendList, sendTemplate, sendText, sendVoice, synthesizeSpeech, transcribe,
   validSignature, vec, viaGateway,
-  type Env, type Provider,
+  type Env, type Provider, type VoiceReplyMode,
 } from './io';
+import { isOwner, resolveOwnerPhones, runDeveloperCommand } from './dev-bridge';
+import { handleTeamCommand, getTeamMemberRole } from './team-commands';
+import { handleOptOutRequest, purgeExpiredCampaignMedia } from '../lib/campaigns';
+import { handleTeamMeetingVote, confirmMeetingRequest, cancelMeetingRequest, createMeetingRequest, checkAndEscalateUrgentMeetings, createUrgentMeetingCallback } from './meeting-coordinator';
+import { conversationService, conversationRequirements, customerIntents, discoveryContext, ensureConversationProject, nextDiscoveryQuestion, persistConversationRequirements, validatedRequirements, resolveShortInput, resolveAllShortInputs, statedName, isQuestionText, type CustomerIntent, type RequirementInput } from './conversation';
+import { prepareConversationQuotation } from './quote-flow';
+import { loadServicePackages } from '../lib/business-brain';
+import { handleOwnerMessage, OWNER_GREETING_RE } from './owner-assistant';
+import { eraseCustomerBusinessData } from '../lib/privacy-erasure';
 
 export type { Env };
 /** Admin → WhatsApp reads the bot through this entrypoint (the website's BOT service binding). */
 export { BotAdmin } from './admin';
-export { clock };                                                // tests move time
+export { clock, isOwner, resolveOwnerPhones, runDeveloperCommand, handleOwnerMessage };                                                // tests move time
 const iso = (ms: number) => new Date(ms).toISOString();
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const LOCK = 45_000;            // longer than a turn can run (room() stops new work after 18 s)
@@ -53,9 +64,27 @@ const SURE = 0.9;               // ...and to send it without a team member check
 const STOP = /^(stop|unsubscribe)(\s+promotions)?[\s.!]*$/i;     // "Stop promotions": Meta's marketing opt-out button
 /** "Delete my data" in the bot's languages (the Yes/No buttons guard against false matches). */
 const DELETE_ASK = /^(please\s+)?(delete|erase|remove)\s+(all\s+)?(of\s+)?(my\s+)?(data|details|chat|info(rmation)?)\b|ente\s+data\s+delete|ഡാറ്റ\s*ഡിലീറ്റ്|डेटा\s*(हटा|डिलीट)|ಡೇಟಾ\s*ಅಳಿಸ/i;
+const GROUNDED_FACTS_RE = /\b(e-?commerce|shop|store|online\s*book|appointment|reservation|what\s*(exactly\s*)?do\s*you\s*do|what\s*(services|is\s*legitforge)|10\s*days?|timeline|how\s*long|maintenance|support|warranty|fixes|code\s*ownership|own\s*(the\s*)?code|whatsapp\s*auto|n8n|seo|nfc|signage)\b/i;
+const BEGINNER_ASK = /\b(don't know|dont know|no idea|confused|not sure.*website|don't understand|help me choose|suggest.*build|what should i build)\b/i;
+const MEETING_ASK = /\b(meet(?:ing)?|schedule.*call|team.*free|google meet|phone call|zoom|can we (?:have a )?call)\b/i;
 
 interface Fields {
   name?: string; business?: string; need?: string; details?: string; refs?: string; timeline?: string; notes?: string;
+  page_count?: string;
+  site_goal?: string;
+  seo_scope?: string;
+  payment_gateway?: string;
+  booking_workflow?: string;
+  suggested_features?: string;
+  confirmed_features?: string;
+  customer_id?: string;
+  project_id?: string;
+  discovery_next?: string;
+  meeting_preference?: string;
+  quote_scope?: { token: string; projectId: string; signature: string };
+  meeting_status?: 'requested' | 'awaiting_team_availability' | 'options_proposed' | 'customer_selected' | 'booking_in_progress' | 'confirmed' | 'reschedule_requested' | 'cancelled' | 'failed';
+  team_confirmed_slot?: number;
+  team_meeting_poll?: { expires_at: string; slots: number[] };
   files?: string[];          // R2 keys of the files they sent (leads/<lead id>/…), shown in Admin → Leads
   file_ack_at?: string;      // the last "saved" notice (an album is many messages: one notice a minute)
   lead_gone?: boolean;       // the admin deleted this enquiry's lead: files are no longer kept
@@ -79,6 +108,10 @@ interface Fields {
   email?: string;
   contact_tries?: number;
   complaint_alert_at?: string; // last urgent complaint alert sent to the team (deduplicated to 15 min)
+  last_prompt?: 'quote_choice' | 'call_offer' | 'delete_confirm' | 'change_details' | string;
+  recent_turns?: { role: 'bot' | 'user'; text: string }[];
+  outbox?: Record<string, { wamid: string | null; status: 'sent' | 'failed'; at: string; body: string }>;
+  requirements_log?: { at: string; action: string; note: string }[];
 }
 export interface Contact {
   wa_id: string; phone: string | null; profile_name: string | null; code: string; lead_id: string; lead_saved: boolean;
@@ -94,7 +127,7 @@ export interface Contact {
 export interface Msg {
   wamid: string; wa_id: string | null; team: string | null; dir: 'in' | 'out'; body: string | null; reply_id: string | null;
   ctx_id: string | null; profile: string | null; question_id: number | null; knowledge_id: number | null;
-  handled_at: string | null; at: string;
+  handled_at: string | null; at: string; quoted_text?: string | null;
 }
 interface Question {
   id: number; wa_id: string; question: string; question_en: string; status: string; answered_by: string | null;
@@ -108,10 +141,11 @@ interface Knowledge {
 /** Answers from chats that became won deals win near-ties (phase 2: learn from won deals). */
 const score = (k: Knowledge) => (k.similarity ?? 0) + 0.02 * Math.min(k.wins ?? 0, 5);
 
-const teamIds = (env: Env) => new Set((env.TEAM_WHATSAPP || '').split(',').map((s) => s.replace(/[\s+]/g, '')).filter(Boolean));
+/** The staff (dev-bridge resolveOwnerPhones: active, verified Admin → Team members). */
+const teamIds = (env: Env) => new Set(env.run?.ownerPhones || []);
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(5)), (b) => CODE_CHARS[b % CODE_CHARS.length]).join('');
-const host = (env: Env) => (env.SITE_URL || 'https://legitforge.pages.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+const host = (env: Env) => (!env.SITE_URL || env.SITE_URL.includes('.example') ? 'https://legitforge.pages.dev' : env.SITE_URL).replace(/^https?:\/\//, '').replace(/\/+$/, '');
 const footer = (env: Env) => `Automated assistant · ${host(env)}/privacy`;
 const ACK = /^(hi+|hello|hey|hai|ok(ay)?|k|thanks?( you)?|thank you|namaskaram|namaste|👍|🙏)[\s!.]*$/i;
 /** Each invocation gets its own call budget (io.ts room()). */
@@ -199,9 +233,9 @@ async function settingsOf(env: Env): Promise<Record<string, string>> {
 }
 
 /** The team's English words (an away message, a saved reply) in the client's language; as written
- *  when the AI is busy or the text holds numbers or emails (they are never sent for translation). */
+ *  when the AI is busy or the text holds numbers, emails or a price (never sent for translation). */
 async function inTheirWords(env: Env, lang: string | null, text: string) {
-  if (!lang || lang === 'en' || redact(text) !== text) return text;
+  if (!lang || lang === 'en' || redact(text) !== text || MONEY.test(text)) return text;
   const r = await chat<{ text: string }>(env, { system: translatePrompt(lang), user: text, schema: TEXT_SCHEMA, name: 'translate', prefer: writer(lang) });
   return r?.text.trim() || text;
 }
@@ -254,14 +288,52 @@ export default {
     ctx.waitUntil(beat(env, 'hook'));
     let body: unknown;
     try { body = JSON.parse(new TextDecoder().decode(raw)); } catch { return new Response('Bad JSON', { status: 400 }); }
-    const rows = [...inbound(body, env), ...metaInbound(body, env, clock.now()).map((r): Msg => ({
+    const e = withRun(env);
+    await resolveOwnerPhones(e);
+    const rows = [...inbound(body, e), ...metaInbound(body, e, clock.now()).map((r): Msg => ({
       ...r, team: null, dir: 'in', ctx_id: null, profile: null, question_id: null, knowledge_id: null, handled_at: null,
     }))];
+    // Resolve persisted operational members and owner before a row can enter customer intake.
+    for (const row of rows) {
+      const sender = row.wa_id || row.team;
+      if (sender) {
+        const isAdm = isOwner(e, sender);                       // staff: every one has the same access
+        const isTeam = isAdm;
+        if (isTeam) {
+          let inTestMode = false;
+          if (isAdm && e.DB) {
+            const bodyText = (row.body ?? '').trim();
+            if (/^(\/test\s*off|\/test\s+customer\s+off|\/dev|\/team)/i.test(bodyText)) {
+              inTestMode = false;
+            } else {
+              const activeTest = await e.DB.prepare('SELECT at FROM bot_limits WHERE key IN (?, ?) AND at > ?')
+                .bind(`admin_test_customer:${sender}`, `owner_test_customer:${sender}`, clock.now())
+                .first<{ at: number }>().catch(() => null);
+              if (activeTest) {
+                inTestMode = true;
+              }
+            }
+          }
+          if (inTestMode) {
+            row.wa_id = sender;
+            row.team = null;
+          } else {
+            row.team = sender;
+            row.wa_id = null;
+          }
+        }
+      }
+    }
     if (!rows.length) return new Response('ok');               // delivery/read statuses: nothing to do
-    const e = withRun(env);
+    const quotedMap = new Map<string, string>();
+    for (const r of rows) {
+      if (r.quoted_text) quotedMap.set(r.wamid, r.quoted_text);
+      delete r.quoted_text;
+    }
     let fresh: Msg[];
     try {
       fresh = await sb<Msg>(e, 'POST', 'messages?on_conflict=wamid', rows, 'resolution=ignore-duplicates,return=representation');
+      for (const f of fresh) if (quotedMap.has(f.wamid)) f.quoted_text = quotedMap.get(f.wamid);
     } catch (err) {
       console.error('[bot] could not store inbound messages; Meta will retry', String(err));
       ctx.waitUntil(beat(env, 'sbfail'));
@@ -326,6 +398,7 @@ export function inbound(body: any, env: Env): Msg[] {
         body: text ? clip(text, 4000) : null, reply_id: reply, ctx_id: m.context?.id ?? null,
         profile: names.get(from) || null, question_id: null, knowledge_id: null, handled_at: null,
         at: iso(Number(m.timestamp) * 1000 || clock.now()),
+        quoted_text: m.context?.quoted_text ?? null,
       });
     }
   }
@@ -333,11 +406,38 @@ export function inbound(body: any, env: Env): Msg[] {
 }
 
 async function processFresh(env: Env, fresh: Msg[]) {
-  for (const m of fresh.filter((m) => m.team)) {
+  await resolveOwnerPhones(env);
+  // Check for developer commands from authorized owner first
+  const devMessages = fresh.filter((m) => {
+    const sender = m.team || m.wa_id;
+    return isOwner(env, sender) && (m.body ?? '').trim().startsWith('/dev');
+  });
+  for (const m of devMessages) {
+    if (!room(env, 15)) return;
+    await runDeveloper(env, m);
+  }
+  const devIds = new Set(devMessages.map((m) => m.wamid));
+  const remaining = fresh.filter((m) => !devIds.has(m.wamid));
+
+  for (const m of remaining.filter((m) => m.team)) {
     if (!room(env, 20)) return;                                // the cron picks up the rest
     await runTeam(env, m);
   }
-  for (const waId of new Set(fresh.filter((m) => m.wa_id && !m.team).map((m) => m.wa_id!))) await runClient(env, waId);
+  for (const waId of new Set(remaining.filter((m) => m.wa_id && !m.team).map((m) => m.wa_id!))) await runClient(env, waId);
+}
+
+/** A developer command from verified staff, claimed and executed safely without touching customer flows. */
+export async function runDeveloper(env: Env, m: Msg) {
+  const now = clock.now();
+  const [mine] = await sb(env, 'PATCH', `messages?wamid=eq.${q(m.wamid)}&handled_at=is.null`, { handled_at: iso(now) });
+  if (!mine) return;
+  try {
+    await runDeveloperCommand(env, m, now);
+  } catch (e) {
+    console.error('[dev-bridge] command failed', String(e));
+    const sender = m.team || m.wa_id;
+    if (sender) await sendText(env, sender, '⚠️ Developer command encountered an internal error. Please check logs.');
+  }
 }
 
 /** A team message, handled once: claimed first (the webhook and the cron never both run it); if it
@@ -360,6 +460,18 @@ interface About { wa_id?: string; sent?: string }
 
 /** One client's unhandled messages, one turn at a time (the lock), then check again. */
 export async function runClient(env: Env, waId: string) {
+  await resolveOwnerPhones(env);
+  // If authorized owner sent /dev commands, process them directly without creating a customer contact or lead
+  if (isOwner(env, waId)) {
+    const pendingDev = await sb<Msg>(env, 'GET', `messages?wa_id=eq.${q(waId)}&team=is.null&dir=eq.in&handled_at=is.null&order=at.asc,wamid.asc&limit=10`);
+    const devMsgs = pendingDev.filter((m) => (m.body ?? '').trim().startsWith('/dev'));
+    for (const dm of devMsgs) {
+      await runDeveloper(env, dm);
+    }
+    const nonDev = pendingDev.filter((m) => !(m.body ?? '').trim().startsWith('/dev'));
+    if (!nonDev.length) return;
+  }
+
   // The worst text message: AI calls, a question and a complete-brief alert, each sent and stored
   // per team member, and the finished brief (its questions, the work list); 4 more for the commit
   // (lead, marks, contact, more?). A voice note or file only ever comes first, so it is not counted.
@@ -384,22 +496,69 @@ export async function runClient(env: Env, waId: string) {
       for (const m of burst) if (m.body!.length > 15 && !ACK.test(m.body!)) same.set(m.body!, (same.get(m.body!) ?? 0) + 1);
       const optOut = pending.some((m) => STOP.test((m.body ?? '').trim()));
       if (!optOut && (burst.length >= 10 || [...same.values()].some((n) => n >= 4))) await turn.block('a flood of messages', pending.at(-1)?.body ?? '');
-      for (const m of pending) {
+      // Fast bypass for owner /dev commands before customer intake logic
+      if (isOwner(env, waId)) {
+        const devMsgs = pending.filter((m) => (m.body ?? '').trim().startsWith('/dev'));
+        for (const dm of devMsgs) {
+          await runDeveloper(env, dm);
+          done.push(dm);
+        }
+      }
+      const pendingCustomer = isOwner(env, waId) ? pending.filter((m) => !(m.body ?? '').trim().startsWith('/dev')) : pending;
+      // Coalesce rapid consecutive plain text intake statements from the same sender arriving in quick succession (<= 6 seconds).
+      // Urgent messages, questions, and commands bypass coalescing completely for immediate, isolated processing.
+      const isUrgentOrCmd = (msg: Msg) => {
+        const body = (msg.body ?? '').trim();
+        return body.startsWith('/')
+          || body.startsWith('#')
+          || body.includes('?')
+          || STOP.test(body)
+          || DELETE_ASK.test(body)
+          || CANCEL_ASK.test(body)
+          || BACK_ASK.test(body)
+          || MENU_ASK.test(body)
+          || LANG_ASK.test(body)
+          || PERSON_ASK.test(body)
+          || isPriceAsk(body)
+          || /\b(urgent|emergency|asap|help now|down|broken|call me|right now)\b/i.test(body);
+      };
+
+      const canCoalesce = pendingCustomer.length > 1
+        && turn.c.step !== 'start'
+        && pendingCustomer.every((m) => !m.reply_id?.startsWith('media:') && !m.reply_id?.includes(':') && (m.body ?? '').trim().length > 0)
+        && !pendingCustomer.some(isUrgentOrCmd)
+        && (Date.parse(pendingCustomer[pendingCustomer.length - 1].at) - Date.parse(pendingCustomer[0].at) <= 6_000);
+
+      const customerTurns: Msg[] = canCoalesce
+        ? [{
+            ...pendingCustomer[pendingCustomer.length - 1],
+            wamid: pendingCustomer[0].wamid,
+            body: pendingCustomer.map((m) => (m.body ?? '').trim()).filter(Boolean).join('\n'),
+          }]
+        : pendingCustomer;
+
+      for (const m of customerTurns) {
         // Always at least one message per turn; a file or voice note only as the first (it can take
         // long, and a turn cut off at 30 s would repeat everything handled before it).
         if (done.length && (!room(env, per + 4) || m.reply_id?.startsWith('media:'))) break;
         const snapshot = structuredClone(turn.c), mark = env.run?.out?.length ?? 0;
+        const prevOutbox = structuredClone(turn.c.fields.outbox);
         try {
-          await turn.handle(m); done.push(m);
+          await turn.handle(m);
+          if (canCoalesce) done.push(...pendingCustomer); else done.push(m);
           // the latest buttons this message got: a typed number or their words answer them next time
           const offered = (env.run?.out ?? []).slice(mark).filter((o) => o.to === waId && o.options?.length).at(-1);
           if (offered) turn.c.fields.opts = { step: turn.c.step, list: offered.options!.slice(0, 10) };
           if (turn.erased) break;                              // the rest of the batch was erased with it
         } catch (e) {
+          const currentOutbox = turn.c.fields.outbox;
           Object.assign(turn.c, snapshot);                     // retried later from the state before it
+          if (currentOutbox) {
+            turn.c.fields.outbox = { ...prevOutbox, ...currentOutbox };
+          }
           if (Date.parse(m.at) < now - 30 * MIN) {             // failing for half an hour: let it go (it would hold up the cron's retries)
             console.error('[bot] gave up on a message after 30 minutes of failures', m.wamid, String(e));
-            done.push(m);
+            if (canCoalesce) done.push(...pendingCustomer); else done.push(m);
             continue;
           }
           console.error('[bot] message failed; the cron retries it', String(e));
@@ -415,8 +574,12 @@ export async function runClient(env: Env, waId: string) {
       // Save what changed (only once the handled marks are in) and release our own lock in one
       // write; a team "take" in between is kept, and a lock that expired and was re-taken is left alone.
       const patch: Record<string, unknown> = { busy_until: null };
-      if (committed) for (const k of Object.keys(turn.c) as (keyof Contact)[]) {
-        if (k !== 'busy_until' && JSON.stringify(turn.c[k]) !== JSON.stringify(old[k])) patch[k] = turn.c[k];
+      if (committed) {
+        for (const k of Object.keys(turn.c) as (keyof Contact)[]) {
+          if (k !== 'busy_until' && JSON.stringify(turn.c[k]) !== JSON.stringify(old[k])) patch[k] = turn.c[k];
+        }
+      } else if (turn.c.fields.outbox && JSON.stringify(turn.c.fields.outbox) !== JSON.stringify(old.fields?.outbox)) {
+        patch.fields = { ...old.fields, outbox: turn.c.fields.outbox };
       }
       const save = () => sb(env, 'PATCH', `contacts?wa_id=eq.${q(waId)}&busy_until=eq.${q(until)}`, patch, 'return=minimal');
       await save().catch(save);                                // one retry: a lost save would undo a block or hand-over
@@ -488,16 +651,29 @@ function optionFor(c: Contact, text: string): Option | null {
   if (!o || o.step !== c.step || !text || !o.list.length) return null;
   if (!(STEP_TAPS[c.step] ?? []).includes(o.list[0].id.split(':')[0])) return null;
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  const n = /^(?:option\s*|no\.?\s*)?(\d{1,2})[.)]?$/i.exec(text.trim())?.[1];
+  const ordinalMap: Record<string, number> = {
+    first: 1, '1st': 1, second: 2, '2nd': 2, third: 3, '3rd': 3, fourth: 4, '4th': 4, fifth: 5, '5th': 5,
+  };
+  const ord = /^(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)(?:\s+one)?$/i.exec(text.trim())?.[1]?.toLowerCase();
+  const n = ord ? String(ordinalMap[ord]) : /^(?:option\s*|no\.?\s*)?(\d{1,2})(?:st|nd|rd|th)?(?:\s*one)?[.)]?$/i.exec(text.trim())?.[1];
   if (n) return o.list.length > 1 ? o.list[Number(n) - 1] ?? null : null;
   return o.list.find((x) => norm(x.title) === norm(text)) ?? null;
 }
 const writer = (lang: string | null): Provider[] => (indic(lang) ? ['gemini'] : ['groq', 'gemini']);
 
 interface Extract {
-  kind: 'answer' | 'question' | 'person' | 'off_topic' | 'unclear' | 'greeting' | 'wait' | 'status' | 'new_enquiry' | 'complaint' | 'add_requirement';
+  kind: 'answer' | 'question' | 'person' | 'off_topic' | 'unclear' | 'greeting' | 'wait' | 'status' | 'new_enquiry'
+    | 'complaint' | 'add_requirement' | 'change_project' | 'quote_request' | 'meeting_request' | 'switch_language' | 'presence'
+    | 'affirmation' | 'negation' | 'correct_requirement' | 'recall_memory';
+  target_lang: Lang | '';
+  service?: ServiceKey | '';
   name: string; business: string; need_en: string; detail_en: string; timeline: string;
   question_en: string; commitment: boolean; price: boolean; mood: 'calm' | 'upset' | 'urgent'; abusive: boolean;
+  question_category?: 'educational' | 'company_fact' | 'consultative_advice' | 'authorization_required' | 'none';
+  intents?: CustomerIntent[];
+  requirements?: RequirementInput[];
+  meeting_preference?: string;
+  next_field?: string;
 }
 type Alert = 'complete' | 'person' | 'call' | 'upset' | 'urgent';
 type How = 'wa' | 'ph' | 'meet';
@@ -533,7 +709,52 @@ const brief = (c: Contact) => `Brief so far: ${serviceLabel(c)} · need: ${clip(
 
 class Turn {
   constructor(readonly env: Env, readonly c: Contact, readonly now: number) {}
-  private say(text: string) { return sendText(this.env, this.c.wa_id, text); }
+  private outIndex = 0;
+  private quotedText: string | null = null;
+
+  private pushHistory(role: 'bot' | 'user', text: string) {
+    if (!text?.trim()) return;
+    this.c.fields.recent_turns = [...(this.c.fields.recent_turns || []), { role, text: clip(text.trim(), 250) }].slice(-6);
+  }
+
+  private recordOutbox(key: string, wamid: string | null, body: string) {
+    if (!this.c.fields.outbox) this.c.fields.outbox = {};
+    this.c.fields.outbox[key] = {
+      wamid,
+      status: wamid ? 'sent' : 'failed',
+      at: iso(this.now),
+      body: clip(body, 200),
+    };
+    const keys = Object.keys(this.c.fields.outbox);
+    if (keys.length > 20) {
+      for (const oldKey of keys.slice(0, keys.length - 20)) {
+        delete this.c.fields.outbox[oldKey];
+      }
+    }
+  }
+
+  private async say(text: string): Promise<string | null> {
+    this.pushHistory('bot', text);
+    const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+    if (this.c.fields.outbox?.[key]?.status === 'sent') {
+      return this.c.fields.outbox[key].wamid;
+    }
+    const replyMode: VoiceReplyMode = this.env.VOICE_REPLY_MODE ?? 'text';
+    const shouldVoice = (replyMode === 'voice') || (replyMode === 'auto' && this.spoken);
+    if (shouldVoice) {
+      const audio = await synthesizeSpeech(this.env, text, this.c.lang ?? 'en');
+      if (audio) {
+        const id = await sendVoice(this.env, this.c.wa_id, audio, key);
+        if (id) {
+          this.recordOutbox(key, id, text);
+          return id;
+        }
+      }
+    }
+    const id = await sendText(this.env, this.c.wa_id, text, key);
+    this.recordOutbox(key, id, text);
+    return id;
+  }
 
   erased = false;
   private wamid = '';                                                      // the message being handled (questions key on it)
@@ -541,12 +762,19 @@ class Turn {
   private at = 0;                                                          // ...and when the client sent it
 
   async handle(msg: Msg) {
+    if (isOwner(this.env, this.c.wa_id) && (msg.body ?? '').trim().startsWith('/dev')) {
+      await runDeveloper(this.env, msg);
+      return;
+    }
     const c = this.c, lang = c.lang ?? 'en';
     this.spoken = false;
+    this.outIndex = 0;
+    this.quotedText = msg.quoted_text || null;
     const pick = msg.reply_id ? null : optionFor(c, (msg.body ?? '').trim());
     const m = pick ? { ...msg, reply_id: pick.id, body: pick.title } : msg;
     delete c.fields.opts;                                                   // any answer: the buttons are used up
     let text = (m.body ?? '').trim();
+    if (text) this.pushHistory('user', text);
     const [kind, value, id, name] = (m.reply_id ?? '').split(':');
     this.wamid = m.wamid; this.at = Date.parse(m.at) || this.now;
     // A voice note becomes its words first (and is stored as them), so a spoken "delete my data"
@@ -558,6 +786,7 @@ class Turn {
       if (heard) {
         text = heard;
         this.spoken = true;
+        this.pushHistory('user', heard);
         await sb(this.env, 'PATCH', `messages?wamid=eq.${q(m.wamid)}`, { body: clip(`🎤 ${heard}`, 4000) }, 'return=minimal');
       } else file = await this.keep('voice', id, undefined, got);
     }
@@ -573,7 +802,34 @@ class Turn {
       return;
     }
     if (c.mode === 'blocked') return;                                       // the team unblocks with "#CODE unblock"
-    if (STOP.test(text)) { c.last_in_at = m.at; c.mode = 'stopped'; await this.say(t(c.lang, 'stopped')); return; }
+    if (kind === 'mtg_confirm' || kind === 'mtg_cancel') {
+      const result = kind === 'mtg_confirm' ? await confirmMeetingRequest(this.env, c.wa_id, value, this.now) : await cancelMeetingRequest(this.env, c.wa_id, value);
+      await this.say(result.message);
+      return;
+    }
+    if (kind === 'qscope') {
+      const pending = c.fields.quote_scope;
+      if (!pending || pending.token !== value || pending.projectId !== c.fields.project_id) { await this.say('That scope confirmation is no longer current. Please request a fresh quotation summary.'); return; }
+      const rows = await conversationRequirements(this.env.DB, pending.projectId);
+      const signature = JSON.stringify(rows.map(r => [r.field_key,r.field_value,r.state,r.source_wamid]));
+      if (pending.signature !== signature) { delete c.fields.quote_scope; await this.say('Your requirements changed. Please review a fresh summary before requesting the quotation.'); return; }
+      await this.env.DB.batch([
+        this.env.DB.prepare("UPDATE project_requirements SET state = 'confirmed', updated_at = ? WHERE project_id = ? AND state = 'requested'").bind(iso(this.now),pending.projectId),
+        this.env.DB.prepare("INSERT INTO audit_events (actor_identity,actor_role,action_type,target_id,after_state) VALUES (?,'customer','scope_confirmed',?,?)").bind(c.wa_id,pending.projectId,pending.signature),
+      ]);
+      const result = await prepareConversationQuotation(this.env.DB,pending.projectId,c.wa_id,this.now,{scopeConfirmed:true,requestKey:pending.token});
+      delete c.fields.quote_scope;
+      await this.say(result.message);
+      if (result.quotation) await toTeam(this.env,this.now,`Quotation awaiting review: ${result.quotation.id} v${result.quotation.version}\nReview: /team quote ${result.quotation.id}\nApproval must match this version and content hash.`,{wa_id:c.wa_id});
+      return;
+    }
+    if (STOP.test(text)) {
+      c.last_in_at = m.at;
+      c.mode = 'stopped';
+      if (this.env.DB) await handleOptOutRequest(this.env.DB, c.wa_id);
+      await this.say(t(c.lang, 'stopped'));
+      return;
+    }
     const askedForReview = !!c.review_at && Date.parse(c.review_at) > this.now - 30 * DAY;   // their reply to it is not a "return"
     const paused = (await settingsOf(this.env)).paused === '1';                         // (paused: everything goes to the team)
     if (!paused && Date.parse(c.last_in_at) < this.now - 30 * DAY && !askedForReview && this.welcomeBack()) {
@@ -639,24 +895,101 @@ class Turn {
         await this.ask();
         return;
       }
+      if (DIRECT_LANG_SWITCH.test(text)) {
+        c.lang = langFromText(text);
+        c.fields.lang_auto = false;
+        if (c.fields.resume) {
+          c.step = c.fields.resume;
+          delete c.fields.resume;
+        } else if (c.step === 'language') {
+          c.step = nextStep(c);
+        }
+        const conf = fill(t(c.lang, 'langSet'), { lang: langTitle(c.lang) });
+        if (c.step === 'done') await this.say(conf);
+        else await this.ask('', conf);
+        return;
+      }
       if (MENU_ASK.test(text)) { if (c.step === 'done' || c.step === 'returning') c.fields.resume = c.step; c.step = 'service'; await this.ask(); return; }
       if (BACK_ASK.test(text) && (c.step === 'language' || (FIELDS as string[]).includes(c.step))) { await this.back(); return; }
       // only while the brief is being asked, and never over a call or a quote (that "cancel" is for the team)
       if (CANCEL_ASK.test(text) && ['service', 'language', ...FIELDS].includes(c.step) && !c.fields.call_at && !c.quote_at) {
         this.restart(); await this.say(t(c.lang, 'cancelled')); return;
       }
-      if (PERSON_ASK.test(text)) {
-        if (!c.fields.person_at || Date.parse(c.fields.person_at) < this.now - DAY) { c.fields.person_at = iso(this.now); await this.alertTeam('person', text); }
-        await this.say(t(c.lang, 'person'));
-        return;
-      }
+      if (PERSON_ASK.test(text)) { await this.askForPerson(text); return; }
     }
 
     // Taps work at any step (an old menu tapped later just updates the answer).
-    if (['ret', 'call', 'how', 'slot'].includes(kind) && c.step === 'start') { c.step = 'service'; await this.ask(text); return; }   // an old button on a fresh chat
+    if (['ret', 'call', 'how', 'slot', 'biz', 'pref'].includes(kind) && c.step === 'start') { c.step = 'service'; await this.ask(text); return; }   // an old button on a fresh chat
+    if (kind === 'biz') {
+      const bizMap: Record<string, string> = {
+        travel: 'Travel agency',
+        restaurant: 'Restaurant / Food',
+        shop: 'Retail / Shop',
+        service: 'Service business',
+        other: 'Other business',
+      };
+      c.fields.business = bizMap[value] || value;
+      c.service = 'website';
+      let advice = '';
+      if (value === 'travel') {
+        advice = c.lang === 'ml'
+          ? 'ട്രാവൽ ഏജൻസിക്ക് ടൂർ പാക്കേജുകൾ കാണിക്കാനും ഉപഭോക്താക്കൾക്ക് അന്വേഷിക്കാനും സാധിക്കുന്ന വെബ്സൈറ്റാണ് അനുയോജ്യം. ആവശ്യമെങ്കിൽ ഓൺലൈൻ ബുക്കിംഗും ചേർക്കാം.'
+          : c.lang === 'mg'
+          ? 'Travel agency-kk tour packages kanikkanum enquiry cheyyanum ulla website aanu best. Direct online booking-um venel add cheyyam.'
+          : c.lang === 'hi'
+          ? 'ट्रैवल एजेंसी के लिए टूर पैकेज दिखाने और इन्क्वायरी लेने वाली वेबसाइट सबसे सही रहती है। ज़रूरत पड़ने पर ऑनलाइन बुकिंग भी जोड़ी जा सकती है।'
+          : 'For a travel agency, a package-listing website showcasing your tours with direct enquiry options is ideal. Direct online booking can also be added if needed.';
+      } else if (value === 'restaurant') {
+        advice = c.lang === 'ml'
+          ? 'റെസ്റ്റോറന്റുകൾക്ക് ഡിജിറ്റൽ മെനു, ലൊക്കേഷൻ, ടേബിൾ റിസർവേഷൻ അല്ലെങ്കിൽ WhatsApp ഓർഡറിംഗ് ഉള്ള വെബ്സൈറ്റാണ് ഏറ്റവും അനുയോജ്യം.'
+          : c.lang === 'mg'
+          ? 'Restaurant-nu digital menu, location, table reservation or WhatsApp ordering ulla website aanu best.'
+          : 'For restaurants, a clean website with digital menu, location, table reservations or WhatsApp ordering works best.';
+      } else {
+        advice = c.lang === 'ml'
+          ? 'നിങ്ങളുടെ ഉൽപ്പന്നങ്ങളും സേവനങ്ങളും വ്യക്തമായി കാണിക്കാനും വേഗത്തിൽ ഓർഡറുകളും അന്വേഷണങ്ങളും നേടാനും സഹായിക്കുന്ന വെബ്സൈറ്റാണ് നല്ലത്.'
+          : 'A focused showcase website highlighting your offerings with fast WhatsApp enquiry options works best.';
+      }
+      c.fields.suggested_features = advice;
+      const prefTitle = c.lang === 'ml'
+        ? 'ഉപഭോക്താക്കൾ നിങ്ങളെ എങ്ങനെ ബന്ധപ്പെടാനാണ് നിങ്ങൾ ആഗ്രഹിക്കുന്നത്?'
+        : c.lang === 'mg'
+        ? 'Customers ningale engane contact/book cheyyanam ennanu agraham?'
+        : c.lang === 'hi'
+        ? 'आप क्या चाहते हैं, ग्राहक आपसे कैसे संपर्क या बुकिंग करें?'
+        : 'How would you like customers to contact or book with you?';
+      await sendButtons(this.env, c.wa_id, `${advice}\n\n${prefTitle}`, CONTACT_PREF_OPTIONS.map((o) => ({ id: o.id, title: o.title })));
+      return;
+    }
+    if (kind === 'pref') {
+      let confirmed = '';
+      if (value === 'wa') confirmed = 'WhatsApp enquiry';
+      else if (value === 'form') confirmed = 'Website enquiry form';
+      else if (value === 'booking') confirmed = 'Direct online booking with payment gateway';
+      else if (value === 'recommend') {
+        const rec = c.lang === 'ml'
+          ? 'തുടക്കക്കാർക്ക് WhatsApp എൻക്വയറി ആണ് ഏറ്റവും എളുപ്പവും ചിലവ് കുറഞ്ഞതും. പിന്നീട് വേണമെങ്കിൽ ഓൺലൈൻ ബുക്കിംഗ് പേയ്മെന്റ് ഗേറ്റ്‌വേ ചേർക്കാം. ഞങ്ങൾ ഇത് ശുപാർശ ചെയ്യുന്നു! 👍'
+          : c.lang === 'mg'
+          ? 'Beginners-nu WhatsApp enquiry aanu easiest and cost-effective. Pineed venel online booking add cheyyam. Ithanu njan recommend cheyyunnath! 👍'
+          : 'For starting out, WhatsApp enquiry is the fastest and lowest friction. You can always add online payments later. That is what I recommend! 👍';
+        await this.say(rec);
+        confirmed = 'WhatsApp enquiry (Recommended starting approach)';
+      }
+      c.fields.confirmed_features = confirmed;
+      c.fields.need = `${c.fields.business || 'Business'} website with ${confirmed}`;
+      await this.saveLead();
+      c.step = 'name';
+      await this.ask('', `Great! I've noted that for your ${c.fields.business || 'project'}. 👍`);
+      return;
+    }
+    if (kind === 'tslot' || kind === 'mtg_accept' || kind === 'mtg_decline') {
+      await this.say('Team availability actions require an authorized team member.');
+      return;
+    }
     if (kind === 'ret') {
-      if (c.step !== 'returning') { await this.ask(); return; }            // an old welcome-back button: ignore it
-      if (value === 'new') { this.restart(); c.step = 'service'; await this.ask(text); return; }
+      if (c.step !== 'returning' && c.fields.last_prompt !== 'quote_choice') { await this.ask(); return; } // an old welcome-back button: ignore it
+      delete c.fields.last_prompt;
+      if (value === 'new') { await this.startNewEnquiry(); return; }
       // a brief the team already has stays done (one from before the newer questions included)
       c.step = !c.lang ? 'language' : c.alerted_at ? 'done' : nextStep(c);
       if (c.step === 'done') await this.say(t(c.lang, 'sameProject')); else await this.ask();
@@ -711,9 +1044,15 @@ class Turn {
     if (kind === 'lang' && LANGS.some((l) => l.key === value)) {
       c.lang = value as Lang;
       c.fields.lang_auto = false;                                          // their choice: kept, whatever they type later
+      const resumed = c.fields.resume;
       if (c.step === 'language' && c.fields.resume) { c.step = c.fields.resume; delete c.fields.resume; }
       else if (c.step === 'start' || c.step === 'service' || c.step === 'language') c.step = nextStep(c);
-      await this.ask();
+      if (resumed && c.step === 'done') {
+        const conf = fill(t(c.lang, 'langSet'), { lang: langTitle(c.lang) });
+        await this.say(conf);
+      } else {
+        await this.ask();
+      }
       return;
     }
     if (kind === 'tl' && TIMELINES[Number(value)] && !c.fields.timeline) { c.fields.timeline = TIMELINES[Number(value)]; await this.advance(''); return; }
@@ -725,10 +1064,63 @@ class Turn {
         if (guess) c.fields.lang_guess = guess;
         if (pre) { c.service = pre; await this.toLanguage(); return; }
         if (!ACK.test(text) && !GREETING_ASK.test(text) && !site) c.fields.notes = join(c.fields.notes, text);
-        if (!site && PRICE_ASK.test(text)) c.fields.price_asked = clip(text, 300);
-        // "Enikku oru website venam": the service is clear, so no menu (and no language list if that is clear too)
-        const said = !site && words(text) >= 3 ? clearService(text) : undefined;
-        if (said) { c.service = said; await this.toLanguage(true); return; }
+        if (!site && isPriceAsk(text)) c.fields.price_asked = clip(text, 300);
+
+        const clean = text.trim();
+        const isPureGreeting = (ACK.test(clean) || GREETING_ASK.test(clean) || /^(hi+|hello+|hey+|namaste|namaskaram|hola)\b[\s.!]*$/i.test(clean))
+          && !clearService(clean) && serviceFromText(clean) === 'other'
+          && !/\b(how|what|can you|do you|will you|could you|explain|is it|kya|kaise|cost|price|rate|booking|payment|website|app)\b|\?/i.test(clean);
+
+        if (isPureGreeting) {
+          if (!c.lang && guess) {
+            c.lang = guess;
+            c.fields.lang_auto = true;
+          }
+          c.step = 'service';
+          await this.ask(text);
+          return;
+        }
+
+        // Service is explicitly mentioned (e.g. "website", "Enikku oru website venam", "travel website", "web app")
+        const said = !site ? clearService(text) : undefined;
+        if (said) {
+          c.service = said;
+          // If customer provided multi-fact requirements or business details upfront, run intelligent intake
+          const hasMultiFact = /\b(i'?m\s+[a-z]|run\s+(?:a|an)\s+[a-z]|have\s+(?:a|an)\s+[a-z]|from\s+[a-z]|for (?:my|our)\s+[a-z]|ready in|\d+\s*(?:weeks?|months?|days?|pages?)|booking|packages?|catalog|portal|feature|agency|store|shop|restaurant|firm|company|seo|static|dynamic|pages?)\b/i.test(text)
+            || resolveAllShortInputs(text).length > 0;
+          if (hasMultiFact || c.lang) {
+            if (!c.lang) {
+              c.lang = guess || 'en';
+              c.fields.lang_auto = true;
+            }
+            c.step = nextStep(c);
+            await this.field(text);
+            return;
+          }
+          await this.toLanguage(true);
+          return;
+        }
+
+        const isQuestion = /\b(how|what|can you|do you|will you|could you|explain|is it|kya|kaise)\b|\?/i.test(text);
+        const isPricing = isPriceAsk(text) || DISCOUNT_RE.test(text);
+        const isRecall = RECALL_MEMORY_ASK.test(text);
+        const isCorrection = CORRECT_REQUIREMENT_RE.test(text);
+        const isPerson = PERSON_ASK.test(text);
+
+        if (isQuestion || isPricing || isRecall || isCorrection || isPerson) {
+          if (!c.lang) {
+            c.lang = guess || 'en';
+            c.fields.lang_auto = true;
+          }
+          const inf = serviceFromText(text) !== 'other' ? serviceFromText(text) : undefined;
+          if (inf) {
+            c.service = inf;
+            c.step = nextStep(c);
+          }
+          await this.field(text);
+          return;
+        }
+
         c.step = 'service';
         await this.ask(text);
         return;
@@ -737,24 +1129,62 @@ class Turn {
         if (ACK.test(text) || GREETING_ASK.test(text)) { await this.ask(text); return; }             // a second "hello": the menu again
         const guess = guessLang(text);
         if (guess && !c.lang) c.fields.lang_guess = guess;
+        const initialShorts = resolveAllShortInputs(text);
+        for (const item of initialShorts) {
+          if (item.field_key === 'business_type') {
+            c.fields.business = item.value === 'travel_agency' ? 'Travel agency' : item.value;
+          }
+        }
         if (c.fields.resume === 'done' && serviceFromText(text) === 'other') {   // "menu" after the brief, then a question
           c.step = 'done'; delete c.fields.resume;
           await this.field(text);
           return;
         }
+        const isQuestion = /\b(how|what|can you|do you|will you|could you|explain|is it|kya|kaise|ethra|rate|cost|price)\b|\?/i.test(text);
+        if (
+          STATUS_ASK.test(text) ||
+          PRESENCE_ASK.test(text) ||
+          CHANGE_PROJECT_ASK.test(text) ||
+          MORE_QUOTE_ASK.test(text) ||
+          WAIT_ASK.test(text) ||
+          AFFIRM_RE.test(text) ||
+          NEGATE_RE.test(text) ||
+          COMPLAINT_NO_CONTACT_ASK.test(text) ||
+          isPriceAsk(text) ||
+          DISCOUNT_RE.test(text) ||
+          RECALL_MEMORY_ASK.test(text) ||
+          CORRECT_REQUIREMENT_RE.test(text) ||
+          PERSON_ASK.test(text) ||
+          isQuestion
+        ) {
+          if (!c.lang && guess) {
+            c.lang = guess;
+            c.fields.lang_auto = true;
+          }
+          await this.field(text);
+          return;
+        }
         c.service = serviceFromText(text);
-        if (c.service === 'other' || words(text) > 3) c.fields.notes = join(c.fields.notes, text);
+        if (c.service === 'other' && words(text) > 3 && SUBSTANTIVE_REQUIREMENT.test(text)) c.fields.notes = join(c.fields.notes, text);
         await this.toLanguage();
         return;
       }
-      case 'language':
+      case 'language': {
         c.lang = langFromText(text);
         c.fields.lang_auto = false;
-        if (words(text) > 3) c.fields.notes = join(c.fields.notes, text);
         c.step = c.fields.resume ?? nextStep(c);
         delete c.fields.resume;
-        await this.ask();
+        const isQuestion = /\b(how|what|can you|do you|will you|could you|explain|is it|kya|kaise|ethra|rate|cost|price|where)\b|\?/i.test(text);
+        if (isPriceAsk(text) || DISCOUNT_RE.test(text) || RECALL_MEMORY_ASK.test(text) || isQuestion
+            || SUBSTANTIVE_REQUIREMENT.test(text) || resolveAllShortInputs(text).length > 0) {
+          await this.field(text);
+          return;
+        }
+        const conf = fill(t(c.lang, 'langSet'), { lang: langTitle(c.lang) });
+        if (c.step === 'done') await this.say(conf);
+        else await this.ask('', conf);
         return;
+      }
       case 'returning':                                                     // typed instead of tapped: the same project
         c.step = !c.lang ? 'language' : c.alerted_at ? 'done' : nextStep(c);
         if (c.step === 'language') await this.ask(); else await this.field(text);
@@ -825,6 +1255,32 @@ class Turn {
     // the team is told only if it has something of theirs (an alert or a question on its phones)
     const told = !!c.alerted_at || (await sb(this.env, 'GET', `messages?wa_id=eq.${q(c.wa_id)}&team=not.is.null&select=wamid&limit=1`)).length > 0;
     count(this.env);
+    // The new CRM has separate projects, quotations and audit snapshots. Complete its
+    // transactional erasure before removing the legacy contact so a failed attempt retries.
+    if (channelOf(c.wa_id) === 'whatsapp') await eraseCustomerBusinessData(this.env.DB, c.wa_id, {
+      legacyLeadIds: ids,
+      cancelEvent: (eventId) => cancelCall(this.env, eventId),
+      listQuoteFiles: async (quoteId, storedKey) => {
+        if (!this.env.MEDIA) {
+          if (storedKey) throw new Error('Private quote storage is unavailable; retry customer erasure.');
+          return [];
+        }
+        const keys: string[] = [];
+        let cursor: string | undefined;
+        do {
+          count(this.env);
+          const page = await this.env.MEDIA.list({prefix:`quotations/${quoteId}/`,cursor});
+          keys.push(...page.objects.map((object) => object.key));
+          cursor = page.truncated ? page.cursor : undefined;
+        } while (cursor);
+        return keys;
+      },
+      deleteQuoteFile: async (key) => {
+        if (!this.env.MEDIA) throw new Error('Private quote storage is unavailable; retry customer erasure.');
+        count(this.env);
+        await this.env.MEDIA.delete(key);
+      },
+    });
     await this.env.DB.prepare(`DELETE FROM leads WHERE source = 'whatsapp' AND (id IN (${ids.map(() => '?').join(',')}) OR (phone IS NOT NULL AND phone = ?))`)
       .bind(...ids, c.phone && channelOf(c.wa_id) === 'whatsapp' ? `+${c.phone}` : null).run();   // a typed number is not proof it is theirs
     const theirs = await sb<Question>(this.env, 'GET', `questions?wa_id=eq.${q(c.wa_id)}&select=id`);
@@ -873,6 +1329,17 @@ class Turn {
     return true;
   }
 
+  /** "Talk to a person" / "ask your team to call me", read without an AI: one alert a day (an urgent one every 15 minutes);
+   *  urgent wording goes to everyone and stops the bot, as the alert says. The reply is true: "notified" only if the alert went out. */
+  private async askForPerson(text: string) {
+    const c = this.c, urgent = URGENT_ASK.test(text);
+    if (c.fields.person_at && Date.parse(c.fields.person_at) >= this.now - (urgent ? 15 * MIN : DAY)) { await this.say(t(c.lang, 'person')); return; }
+    c.fields.person_at = iso(this.now);
+    const reached = await this.alertTeam(urgent ? 'urgent' : 'person', text);
+    if (urgent && reached > 0) { c.mode = 'human'; c.taken_by = null; }
+    await this.say(personReply(c.lang ?? 'en', reached > 0));
+  }
+
   private restart() {
     const prev = [...(this.c.fields.prev_leads ?? []), ...(this.c.lead_saved ? [this.c.lead_id] : [])].slice(-10);
     // ponytail: wins follow the current enquiry only; an earlier one marked Won later is not credited
@@ -889,7 +1356,7 @@ class Turn {
     const prev = [...(c.fields.prev_leads ?? []), ...(c.lead_saved ? [c.lead_id] : [])].slice(-10);
     Object.assign(c, {
       lead_id: crypto.randomUUID(),
-      code: Math.random().toString(36).slice(2, 7).toUpperCase(),
+      code: newCode(),
       lead_saved: false,
       won_counted: false,
       step: 'service' as Step,
@@ -915,17 +1382,21 @@ class Turn {
   /** Query real lead status from D1 / session rather than inventing progress or percentages */
   private async reportRealStatus(): Promise<string> {
     const c = this.c, lang = c.lang ?? 'en';
-    if (c.step !== 'done' && !c.alerted_at) {
-      return t(lang, 'statusMidBrief');
-    }
+    const ids = [c.lead_id, ...(c.fields.prev_leads ?? [])].filter(Boolean);
     let leadStatus: string | undefined;
     try {
-      const row = await this.env.DB.prepare(
-        'SELECT status FROM leads WHERE id = ?'
-      ).bind(c.lead_id).first<{ status: string }>();
-      leadStatus = row?.status;
+      if (this.env.DB && ids.length) {
+        const row = await this.env.DB.prepare(
+          `SELECT status FROM leads WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT 1`
+        ).bind(...ids).first<{ status: string }>();
+        leadStatus = row?.status;
+      }
     } catch (e) {
       console.error('[bot] status check D1 query failed', String(e));
+    }
+
+    if (c.step !== 'done' && !c.alerted_at && !c.fields.prev_leads?.length && (!leadStatus || leadStatus === 'new')) {
+      return t(lang, 'statusMidBrief');
     }
 
     if (c.mode === 'human' || c.taken_by || leadStatus === 'contacted') {
@@ -948,27 +1419,53 @@ class Turn {
       case 'start': case 'service': {
         const l = c.lang ?? c.fields.lang_guess ?? (seen ? guessLang(seen) : undefined);
         if (prefix) await this.say(prefix);
-        await sendList(this.env, c.wa_id, t(l, 'welcome'), t(l, 'menu'),
-          SERVICES.map((s) => ({ id: `svc:${s.key}`, title: s.title, description: s.description })), footer(this.env));
+        const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+        if (this.c.fields.outbox?.[key]?.status === 'sent') return;
+        const id = await sendList(this.env, c.wa_id, t(l, 'welcome'), t(l, 'menu'),
+          SERVICES.map((s) => ({ id: `svc:${s.key}`, title: s.title, description: s.description })), footer(this.env), key);
+        this.recordOutbox(key, id, t(l, 'welcome'));
         return;
       }
-      case 'language':
+      case 'language': {
         if (prefix) await this.say(prefix);
-        await sendList(this.env, c.wa_id, LANG_PROMPT, 'Language', LANGS.map((l) => ({ id: `lang:${l.key}`, title: l.title })), footer(this.env));
+        const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+        if (this.c.fields.outbox?.[key]?.status === 'sent') return;
+        const id = await sendList(this.env, c.wa_id, LANG_PROMPT, 'Language', LANGS.map((l) => ({ id: `lang:${l.key}`, title: l.title })), footer(this.env), key);
+        this.recordOutbox(key, id, LANG_PROMPT);
         return;
+      }
       case 'done':
         if (prefix) await this.say(prefix);
         return;
-      case 'returning':                                                     // (again after "language")
+      case 'returning': {
         if (prefix) await this.say(prefix);
-        await sendButtons(this.env, c.wa_id, t(lang, 'welcomeBack'), TEXT[lang].retBtn.map((title, i) => ({ id: `ret:${i ? 'new' : 'same'}`, title })));
+        const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+        if (this.c.fields.outbox?.[key]?.status === 'sent') return;
+        const id = await sendButtons(this.env, c.wa_id, t(lang, 'welcomeBack'), TEXT[lang].retBtn.map((title, i) => ({ id: `ret:${i ? 'new' : 'same'}`, title })), key);
+        this.recordOutbox(key, id, t(lang, 'welcomeBack'));
         return;
-      case 'timeline':
-        await sendButtons(this.env, c.wa_id, lead + TEXT[lang].timeline, TEXT[lang].tl.map((title, i) => ({ id: `tl:${i}`, title })));
+      }
+      case 'timeline': {
+        const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+        if (this.c.fields.outbox?.[key]?.status === 'sent') return;
+        const id = await sendButtons(this.env, c.wa_id, lead + TEXT[lang].timeline, TEXT[lang].tl.map((title, i) => ({ id: `tl:${i}`, title })), key);
+        this.recordOutbox(key, id, lead + TEXT[lang].timeline);
         return;
+      }
       case 'details': case 'refs': case 'contact': {
-        const asked = c.step === 'contact' ? t(lang, 'contact') : c.step === 'refs' ? t(lang, 'refs') : DETAILS[lang][c.service as Exclude<ServiceKey, 'other'>];
-        await sendButtons(this.env, c.wa_id, lead + asked, [{ id: `skip:${c.step}`, title: t(lang, 'skip') }]);
+        let asked = c.step === 'contact' ? t(lang, 'contact') : c.step === 'refs' ? t(lang, 'refs') : DETAILS[lang][c.service as Exclude<ServiceKey, 'other'>];
+        if (c.step === 'details' && c.service && c.fields.discovery_next) {
+          const service = await conversationService(this.env.DB, c.service).catch(() => null);
+          const project = service ? await this.project() : null;
+          if (project && service) {
+            const question = nextDiscoveryQuestion(service, await conversationRequirements(this.env.DB, project.id), c.fields.discovery_next);
+            if (question) asked = await inTheirWords(this.env, c.lang, question.prompt);
+          }
+        }
+        const key = `out:${this.wamid || this.now}:${this.outIndex++}`;
+        if (this.c.fields.outbox?.[key]?.status === 'sent') return;
+        const id = await sendButtons(this.env, c.wa_id, lead + asked, [{ id: `skip:${c.step}`, title: t(lang, 'skip') }], key);
+        this.recordOutbox(key, id, lead + asked);
         return;
       }
       default:
@@ -984,7 +1481,7 @@ class Turn {
       await this.alertTeam('complete');
       if (c.fields.price_asked && !c.fields.call_at) {                    // they asked the price first: the call offer now
         delete c.fields.price_asked;
-        await sendButtons(this.env, c.wa_id, t(c.lang, 'price'), TEXT[c.lang ?? 'en'].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
+        await sendButtons(this.env, c.wa_id, await this.priceOffer(c.lang), TEXT[c.lang ?? 'en'].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
       }
       await this.showWork().catch((e) => console.error('[bot] work list failed', String(e)));
       return;
@@ -1007,8 +1504,131 @@ class Turn {
     }
 
     // Fast-path intent checks for conversational commands / dialect utterances
+    if (PERSON_ASK.test(text) || /\b(contact(?:\s+the)?\s+team|can\s+someone\s+call\s+me|ask\s+the\s+team|call\s+me\s+please|send\s+(?:this\s+)?to\s+(?:your\s+)?team|forward\s+to\s+(?:the\s+)?team)\b/i.test(text)) {
+      await this.askForPerson(text);
+      return;
+    }
+    if (BEGINNER_ASK.test(text) && text.length < 90 && !/\b(?:run|agency|shop|need|booking|payment)\b/i.test(text)) {
+      c.service = 'website';
+      const intro = formatBeginnerIntro(lang);
+      await sendButtons(this.env, c.wa_id, intro, BEGINNER_BIZ_OPTIONS.map((o) => ({ id: o.id, title: o.title })));
+      return;
+    }
+    if (MEETING_ASK.test(text) && text.length < 85 && !/\b(?:website|app|packages|payment|need|cost|price)\b/i.test(text)) {
+      c.fields.meeting_status = 'requested';
+      if (!c.fields.call_at || Date.parse(c.fields.call_at) < this.now - DAY) {
+        c.fields.call_at = iso(this.now);
+        await this.alertTeam('call');
+      }
+      if (!c.phone) {
+        c.fields.call_how = 'meet';
+        if (!(await this.offerSlots())) await this.callByTeam();
+        return;
+      }
+      const asked = await sendButtons(this.env, c.wa_id, t(lang, 'howAsk'), TEXT[lang].howBtn.map((title, i) => ({ id: `how:${HOW[i]}`, title })));
+      if (!asked) await this.say(t(c.lang, 'callSoon'));
+      return;
+    }
     if (WAIT_ASK.test(text)) {
       await this.say(t(lang, 'wait'));
+      return;
+    }
+    if (/\b(?:where\s+(?:are\s+you|is\s+(?:your\s+)?(?:office|company|studio|team|located)|located)|evideya\s*office|office\s*evide)\b/i.test(text)) {
+      const locText = lang === 'ml'
+        ? 'LegitForge കേരളത്തിലാണ് സ്ഥിതി ചെയ്യുന്നത് (https://legitforge.pages.dev/contact). ഇന്ത്യയിലുടനീളവും ആഗോളതലത്തിലുമുള്ള ക്ലയന്റുകൾക്കായി ഞങ്ങൾ പ്രവർത്തിക്കുന്നു.'
+        : lang === 'mg'
+        ? 'LegitForge Kerala-yil aanu based (https://legitforge.pages.dev/contact). All-India & globally clients-nu vendi njangal work cheyyunnu.'
+        : lang === 'hi'
+        ? 'LegitForge केरल, भारत में स्थित है (https://legitforge.pages.dev/contact)। हम पूरे भारत और वैश्विक स्तर पर काम करते हैं।'
+        : 'LegitForge is based in Kerala, India (https://legitforge.pages.dev/contact). We build software, websites, and automations for clients across India and globally.';
+      if (c.step === 'done') {
+        await this.say(locText);
+      } else {
+        await this.ask('', locText);
+      }
+      return;
+    }
+    if (CHANGE_PROJECT_ASK.test(text)) {
+      c.fields.last_prompt = 'change_details';
+      await this.say(t(lang, 'changeProjectPrompt'));
+      return;
+    }
+    if ((c.fields.last_prompt === 'quote_choice' || c.step === 'returning') && NEW_CHOICE_RE.test(text)) {
+      delete c.fields.last_prompt;
+      await this.startNewEnquiry();
+      return;
+    }
+    if ((c.fields.last_prompt === 'quote_choice' || c.step === 'returning') && SAME_CHOICE_RE.test(text)) {
+      delete c.fields.last_prompt;
+      await this.say(t(lang, 'sameProject'));
+      return;
+    }
+    if (MORE_QUOTE_ASK.test(text) || /\b(?:also\s+(?:want|need)\s+to\s+(?:build|make|create|have|start)|also\s+(?:need|want|have|build)|another|second|different|new)\s+(?:a\s+|an\s+)?(?:project|business|chatbot|whatsapp\s*bot|website|web\s*app|app)\b/i.test(text)) {
+      c.fields.last_prompt = 'quote_choice';
+      await sendButtons(this.env, c.wa_id, t(lang, 'quoteClarify'), TEXT[lang].quoteBtn.map((title, i) => ({ id: `ret:${i ? 'new' : 'same'}`, title })));
+      return;
+    }
+    if (DIRECT_LANG_SWITCH.test(text)) {
+      c.lang = langFromText(text);
+      c.fields.lang_auto = false;
+      const conf = fill(t(c.lang, 'langSet'), { lang: langTitle(c.lang) });
+      if (step === 'done') await this.say(conf);
+      else await this.ask('', conf);
+      return;
+    }
+    if (PRESENCE_ASK.test(text)) {
+      await this.say(t(lang, 'presence'));
+      return;
+    }
+    if (RECALL_MEMORY_ASK.test(text)) {
+      const memory = formatProjectMemory(lang, c.fields, c.service);
+      await this.say(memory);
+      return;
+    }
+    // Only a message that asks nothing but the price is answered here. One that also states what they need
+    // goes on to be read, so none of it is lost (the price is routed there too).
+    const priceOnly = text.split(/[\r\n]+|(?<=[.!?])\s+/).every((s) => /\?\s*$/.test(s) || isPriceAsk(s) || s.trim().split(/\s+/).length < 4)
+      && !/\b(?:i'?m|i\s+am|i\s+run|i\s+have|we\s+need|we\s+have|i\s+need|i\s+want|we\s+want)\b|\bmy\s+(?:business|shop|company|name)\b|\bfor\s+my\b/i.test(text);
+    if (priceOnly && (isPriceAsk(text) || /\b(?:cost|rate|pricing|quote|charges?)\b/i.test(text))) {
+      await this.priceReply(text, step, lang);
+      return;
+    }
+
+    if (AFFIRM_RE.test(text)) {
+      if (c.fields.last_prompt === 'call_offer') {
+        delete c.fields.last_prompt;
+        if (!c.fields.call_at || Date.parse(c.fields.call_at) < this.now - DAY) {
+          c.fields.call_at = iso(this.now);
+          await this.alertTeam('call');
+        }
+        const asked = await sendButtons(this.env, c.wa_id, t(lang, 'howAsk'), TEXT[lang].howBtn.map((title, i) => ({ id: `how:${HOW[i]}`, title })));
+        if (!asked) await this.say(t(c.lang, 'callSoon'));
+        return;
+      }
+      if (c.fields.last_prompt === 'delete_confirm') {
+        delete c.fields.last_prompt;
+        await this.erase();
+        return;
+      }
+      if (c.fields.last_prompt === 'quote_choice') {
+        await this.say(t(lang, 'quoteClarify'));
+        return;
+      }
+      await this.say(t(lang, 'affirmClarify'));
+      return;
+    }
+    if (NEGATE_RE.test(text) && !/\b(?:payment|gateway|online|domain|hosting|seo|pages?|ecommerce)\b/i.test(text)) {
+      if (c.fields.last_prompt === 'delete_confirm') {
+        delete c.fields.last_prompt;
+        await this.say(t(lang, 'kept'));
+        return;
+      }
+      if (c.fields.last_prompt === 'call_offer') {
+        delete c.fields.last_prompt;
+        await this.say(t(lang, 'keepGoing'));
+        return;
+      }
+      await this.say(t(lang, 'keepGoing'));
       return;
     }
     if (NEW_ENQUIRY_ASK.test(text)) {
@@ -1034,7 +1654,7 @@ class Turn {
     }
     if (STATUS_ASK.test(text)) {
       const msg = await this.reportRealStatus();
-      if (step === 'done' || c.alerted_at) {
+      if (step === 'done' || c.alerted_at || c.fields.prev_leads?.length) {
         await this.say(msg);
       } else {
         await this.ask('', msg);
@@ -1051,12 +1671,228 @@ class Turn {
     }
 
     const before = JSON.stringify(FIELDS.map((f) => c.fields[f]));
+    if (!c.fields.name) {                                                  // "I'm Rahul": their own words win, never the WhatsApp profile name
+      const stated = statedName(text);
+      if (stated) c.fields.name = clip(redact(stated), 80);
+    }
     const asked = step === 'details' && c.service && c.service !== 'other' ? DETAILS.en[c.service] : undefined;
-    const x = await this.ai<Extract>({ system: extractPrompt(step, asked), user: text, schema: EXTRACT_SCHEMA, name: 'extract' }, reader(c.lang, text));
+    const historyText = redact(
+      (c.fields.recent_turns || [])
+        .map((turn) => `${turn.role === 'bot' ? 'Assistant' : 'Client'}: "${turn.text}"`)
+        .join('\n'),
+    );
+    const contextParts = [
+      c.service ? `Current service: ${serviceLabel(c)}` : null,
+      c.fields.name ? `Client name: ${c.fields.name}` : null,
+      c.fields.business ? `Business: ${c.fields.business}` : null,
+      c.fields.need ? `Project brief: ${c.fields.need}` : null,
+      c.fields.last_prompt ? `Last assistant action: ${c.fields.last_prompt}` : null,
+      c.step === 'done' ? 'Brief status: Complete' : `Brief status: Step ${c.step}`,
+      this.quotedText ? `Client is directly replying to/quoting earlier message: "${clip(this.quotedText, 250)}"` : null,
+    ].filter(Boolean);
+    // Deterministic requirements resolution (works with or without LLM)
+    const inferredSvc = clearService(text) || (serviceFromText(text) !== 'other' ? serviceFromText(text) : undefined);
+    if (inferredSvc && inferredSvc !== 'other' && (!c.service || c.service === 'other')) {
+      c.service = inferredSvc;
+      if (c.step === 'start' || c.step === 'service') c.step = nextStep(c);
+      await this.saveLead();
+    }
+    const shortInputs = resolveAllShortInputs(text, { lastFieldAsked: c.fields.discovery_next, service: c.service, business: c.fields.business });
+    if (shortInputs.length > 0) {
+      // On the step that asks for it (business, need, the service's own question, websites) this message IS the answer: it is stored
+      // below as written, never replaced by a label. Anywhere else the fact is kept and said back, and the brief goes on with its next question.
+      const ownAnswer = step === 'business' || step === 'need' || step === 'details' || step === 'refs';
+      const addDetail = (part: string, has: RegExp) => { if (!ownAnswer) c.fields.details = c.fields.details && !has.test(c.fields.details) ? `${c.fields.details}; ${part}` : c.fields.details || part; };
+      for (const item of shortInputs) {
+        if (item.field_key === 'business_type' && !c.fields.business && !ownAnswer) {
+          c.fields.business = item.value === 'travel_agency' ? 'Travel agency' : item.value.charAt(0).toUpperCase() + item.value.slice(1).replace(/_/g, ' ');
+        }
+        if (item.field_key === 'page_count') {
+          c.fields.page_count = item.value;
+          if (!c.service || c.service === 'other') c.service = 'website';
+          if (!ownAnswer) c.fields.details = c.fields.details && !c.fields.details.includes(`${item.value} pages`)
+            ? `${c.fields.details.replace(/\b\d+\s+pages\b/g, '')}; ${item.value} pages`.replace(/^;\s*/, '')
+            : `${item.value} pages`;
+        }
+        if (item.field_key === 'site_goal') {
+          c.fields.site_goal = item.value;
+          if (!c.fields.need && !ownAnswer) c.fields.need = `${item.value} website`;
+          if (!c.service || c.service === 'other') c.service = 'website';
+        }
+        if (item.field_key === 'seo_scope') {
+          c.fields.seo_scope = item.value;
+          if (!c.service || c.service === 'other') c.service = 'website';
+          addDetail(`${item.value} SEO`, /SEO/);
+        }
+        if (item.field_key === 'payment_gateway') {
+          c.fields.payment_gateway = item.value;
+          if (!c.service || c.service === 'other') c.service = 'website';
+        }
+        if (item.field_key === 'booking_workflow') {
+          c.fields.booking_workflow = item.value;
+          if (!c.service || c.service === 'other') c.service = 'website';
+          addDetail(item.value === 'patient_appointment_booking' ? 'Patient appointment booking' : 'Online booking', /booking/i);
+        }
+      }
+      if (c.service) {
+        const service = await conversationService(this.env.DB, c.service).catch(() => null);
+        const project = service ? await this.project() : null;
+        if (service && project) {
+          await persistConversationRequirements(this.env.DB, project, c.wa_id, this.wamid, shortInputs);
+          const rows = await conversationRequirements(this.env.DB, project.id);
+          c.fields.confirmed_features = rows.filter((r) => ['requested', 'confirmed'].includes(r.state)).map((r) => `${r.field_key}: ${r.field_value}`).join('; ');
+        }
+      }
+      await this.saveLead();
+      // A message that says more than these few words (a question, a price, a meeting, a name, the whole scope) goes on to be read in full,
+      // with these facts already kept; only a short fact on its own is said back and moved on from.
+      const asksToo = text.split(/[\r\n]+|(?<=[.!?])\s+/).some((sentence) => isQuestionText(sentence) || sentence.trim().split(/\s+/).length > 6);
+      if (step !== 'done' && !ownAnswer && !asksToo) {
+        await this.advance(shortInputAck(lang, shortInputs, c.fields.business));   // their words in their language, then the next question with its Skip
+        return;
+      }
+    }
+
+    const existingProject = c.service ? await this.project() : null;
+    const activeService = c.service ? await conversationService(this.env.DB, c.service).catch(() => null) : null;
+    if (existingProject && activeService) contextParts.push(discoveryContext(activeService, await conversationRequirements(this.env.DB, existingProject.id)));
+    const projectContext = redact(contextParts.join('\n'));
+
+    const x = await this.ai<Extract>(
+      { system: extractPrompt(step, asked, historyText, projectContext), user: text, schema: EXTRACT_SCHEMA, name: 'extract' },
+      reader(c.lang, text),
+    );
     let prefix = '';
     if (x) {
+      if (x.kind === 'new_enquiry') {
+        await this.startNewEnquiry();
+        x.kind = 'answer';
+      }
+      // Persist every validated requirement before choosing a response branch. Secondary intents
+      // survive a pricing question, an interruption or a meeting request.
+      if (x.service && serviceByKey(x.service) && (!c.service || c.service === 'other')) c.service = x.service as ServiceKey;
+      if (x.business && (!c.fields.business || c.fields.business === 'Travel agency')) c.fields.business = clip(redact(x.business), 200);
+      if (x.name && !c.fields.name) c.fields.name = clip(redact(x.name), 80);
+      const service = c.service ? await conversationService(this.env.DB, c.service).catch(() => null) : null;
+      const project = service ? await this.project() : null;
+      if (service && project) {
+        const changes = validatedRequirements(x, redact(text), service);
+        const shortInputs = resolveAllShortInputs(text, { lastFieldAsked: c.fields.discovery_next, service: c.service, business: c.fields.business });
+        const ownAnswer = step === 'business' || step === 'need' || step === 'details' || step === 'refs';   // stored as written below, not as a label
+        for (const input of shortInputs) {
+          if (!changes.some((r) => r.field_key === input.field_key)) {
+            changes.push(input);
+          }
+          if (input.field_key === 'page_count') {
+            c.fields.page_count = input.value;
+            if (!ownAnswer) c.fields.details = join(c.fields.details, `${input.value} pages`);
+          } else if (input.field_key === 'seo_scope') {
+            c.fields.seo_scope = input.value;
+          } else if (input.field_key === 'payment_gateway') {
+            c.fields.payment_gateway = input.value;
+          } else if (input.field_key === 'booking_workflow') {
+            c.fields.booking_workflow = input.value;
+            const label = input.value === 'patient_appointment_booking' ? 'Patient appointment booking' : 'Online booking';
+            if (!ownAnswer) c.fields.details = c.fields.details && !/booking/i.test(c.fields.details) ? `${c.fields.details}; ${label}` : c.fields.details || label;
+          } else if (input.field_key === 'site_goal') {
+            c.fields.site_goal = input.value;
+          } else if (input.field_key === 'business_type' && !c.fields.business) {
+            c.fields.business = input.value === 'travel_agency' ? 'Travel agency' : input.value === 'dental_clinic' ? 'Dental clinic' : input.value === 'cafe' ? 'Cafe' : input.value.charAt(0).toUpperCase() + input.value.slice(1).replace(/_/g, ' ');
+          }
+        }
+        await persistConversationRequirements(this.env.DB, project, c.wa_id, this.wamid, changes);
+        if (changes.length) {
+          c.fields.discovery_next = x.next_field;
+          const rows = await conversationRequirements(this.env.DB, project.id);
+          c.fields.confirmed_features = rows.filter((r) => ['requested', 'confirmed'].includes(r.state)).map((r) => `${r.field_key}: ${r.field_value}`).join('; ');
+        }
+      }
+      if (customerIntents(x).includes('human') || /\b(contact(?:\s+the)?\s+team|can\s+someone\s+call\s+me|ask\s+the\s+team|call\s+me\s+please|send\s+(?:this\s+)?to\s+(?:your\s+)?team|forward\s+to\s+(?:the\s+)?team)\b/i.test(text)) {
+        const reached = await this.alertTeam('person', text);
+        await this.say(personReply(c.lang ?? 'en', reached > 0));
+        return;
+      }
+      if (customerIntents(x).includes('meeting')) {
+        c.fields.meeting_status = 'requested';
+        if (x.meeting_preference) c.fields.meeting_preference = clip(x.meeting_preference, 160);
+        if (x.kind !== 'meeting_request') await this.say('I have noted your meeting request. After these details, choose a call type and I will check the calendar.');
+      }
       if (x.kind === 'wait') { await this.say(t(lang, 'wait')); return; }
-      if (x.kind === 'new_enquiry') { await this.startNewEnquiry(); return; }
+      if (x.kind === 'change_project') {
+        c.fields.last_prompt = 'change_details';
+        await this.say(t(lang, 'changeProjectPrompt'));
+        return;
+      }
+      if (x.kind === 'quote_request') {
+        const project = await this.project();
+        if (!project) { await this.say('Please select the project service and provide its requirements before requesting a quotation.'); return; }
+        const rows = await conversationRequirements(this.env.DB,project.id);
+        const scope = rows.filter(row => ['requested','confirmed','rejected'].includes(row.state));
+        if (!scope.length) { await this.say('I need to confirm your project requirements before preparing a quotation. Please describe what the solution should do.'); return; }
+        const token = crypto.randomUUID();
+        c.fields.quote_scope = {token,projectId:project.id,signature:JSON.stringify(rows.map(r => [r.field_key,r.field_value,r.state,r.source_wamid]))};
+        await sendButtons(this.env,c.wa_id,`Please confirm the scope for ${project.title}:\n${scope.map(r => `• ${r.field_key}: ${r.field_value}${r.state === 'rejected' ? ' (excluded)' : ''}`).join('\n')}\n\nThe team will review the price and terms before an official PDF is issued.`,[{id:`qscope:${token}`,title:'Confirm scope'}]);
+        return;
+      }
+      if (x.kind === 'meeting_request' && !x.price) {
+        await sendButtons(this.env,c.wa_id,t(lang,'howAsk'),TEXT[lang].howBtn.map((title,i)=>({id:`how:${HOW[i]}`,title})));
+        return;
+      }
+      if (x.kind === 'switch_language') {
+        if (x.target_lang && LANGS.some((l) => l.key === x.target_lang)) {
+          c.lang = x.target_lang as Lang;
+          c.fields.lang_auto = false;
+          const conf = fill(t(c.lang, 'langSet'), { lang: langTitle(c.lang) });
+          if (step === 'done') await this.say(conf);
+          else await this.ask('', conf);
+          return;
+        }
+        if (c.step !== 'language') c.fields.resume = c.step === 'start' ? 'service' : c.step;
+        c.step = 'language';
+        await this.ask();
+        return;
+      }
+      if (x.kind === 'presence') {
+        await this.say(t(lang, 'presence'));
+        return;
+      }
+      if (x.kind === 'affirmation') {
+        if (c.fields.last_prompt === 'call_offer') {
+          delete c.fields.last_prompt;
+          if (!c.fields.call_at || Date.parse(c.fields.call_at) < this.now - DAY) {
+            c.fields.call_at = iso(this.now);
+            await this.alertTeam('call');
+          }
+          const askedBtn = await sendButtons(this.env, c.wa_id, t(lang, 'howAsk'), TEXT[lang].howBtn.map((title, i) => ({ id: `how:${HOW[i]}`, title })));
+          if (!askedBtn) await this.say(t(c.lang, 'callSoon'));
+          return;
+        }
+        if (c.fields.last_prompt === 'delete_confirm') {
+          delete c.fields.last_prompt;
+          await this.erase();
+          return;
+        }
+        if (c.fields.last_prompt === 'quote_choice') {
+          await this.say(t(lang, 'quoteClarify'));
+          return;
+        }
+        await this.say(t(lang, 'affirmClarify'));
+        return;
+      }
+      if (x.kind === 'negation') {
+        if (c.fields.last_prompt === 'delete_confirm') {
+          delete c.fields.last_prompt;
+          await this.say(t(lang, 'kept'));
+          return;
+        }
+        if (c.fields.last_prompt === 'call_offer') {
+          delete c.fields.last_prompt;
+          await this.say(t(lang, 'keepGoing'));
+          return;
+        }
+        await this.say(t(lang, 'keepGoing'));
+        return;
+      }
       if (x.kind === 'complaint') {
         const lastAlert = c.fields.complaint_alert_at ? Date.parse(c.fields.complaint_alert_at) : 0;
         let reached = 0;
@@ -1076,7 +1912,7 @@ class Turn {
       }
       if (x.kind === 'status') {
         const msg = await this.reportRealStatus();
-        if (step === 'done' || c.alerted_at) { await this.say(msg); return; }
+        if (step === 'done' || c.alerted_at || c.fields.prev_leads?.length) { await this.say(msg); return; }
         await this.ask('', msg);
         return;
       }
@@ -1086,11 +1922,30 @@ class Turn {
         return;
       }
 
-      if (x.name && !c.fields.name) c.fields.name = clip(x.name, 80);
-      if (x.business && !c.fields.business) c.fields.business = clip(x.business, 200);
-      if (x.need_en && step !== 'details' && step !== 'refs') c.fields.need = join(c.fields.need, x.need_en, 1000);
-      if (x.timeline && !c.fields.timeline) c.fields.timeline = clip(x.timeline, 120);
-      if (x.detail_en && (step === 'details' || step === 'refs') && !c.fields[step]) c.fields[step] = clip(x.detail_en, 600);
+      if (x.service && serviceByKey(x.service) && (!c.service || c.service === 'other')) {
+        c.service = x.service as ServiceKey;
+        if (c.step === 'start' || c.step === 'service') c.step = nextStep(c);
+      }
+      if (x.name && !c.fields.name) c.fields.name = clip(redact(x.name), 80);
+      if (x.business && (!c.fields.business || c.fields.business === 'Travel agency')) c.fields.business = clip(redact(x.business), 200);
+      if (x.need_en && step !== 'details' && step !== 'refs') c.fields.need = join(c.fields.need, redact(x.need_en), 1000);
+      if (x.timeline && !c.fields.timeline) c.fields.timeline = clip(redact(x.timeline), 120);
+      if (x.detail_en && (step === 'details' || step === 'refs') && !c.fields[step]) c.fields[step] = clip(redact(x.detail_en), 600);
+      if ((!c.service || c.service === 'other') && (clearService(text) || serviceFromText(text) !== 'other')) {
+        const inf = clearService(text) || serviceFromText(text);
+        if (inf && inf !== 'other') {
+          c.service = inf;
+          if (c.step === 'start' || c.step === 'service') c.step = nextStep(c);
+        }
+      }
+      if (c.fields.business && c.fields.need) {
+        const b = c.fields.business.trim();
+        const n = c.fields.need.trim();
+        if (/^(?:build|create|make|need|want|develop|get)?\s*(?:a\s+)?(?:web\s?site|site|web\s?app|app|software|system|portal)[.!]?$/i.test(n) && !n.toLowerCase().includes(b.toLowerCase())) {
+          const serviceNoun = c.service === 'app' ? 'web app' : 'website';
+          c.fields.need = `${b} ${serviceNoun}`;
+        }
+      }
       if (x.abusive) {
         // One flag goes to a person (an AI can misread anger or a pasted promo); a second blocks.
         c.fields.flags = (c.fields.flags ?? 0) + 1;
@@ -1098,10 +1953,35 @@ class Turn {
         if (await this.handOver('upset', text)) return;
       }
       if ((x.mood === 'upset' || x.mood === 'urgent') && (await this.handOver(x.mood, text))) return;
-      if (x.kind === 'question' && x.price && !x.commitment) {
-        // Prices are the team's: the question goes to them and the client is offered a call.
-        await this.escalate(text, x.question_en || text, { kind: 'price' });
-        await sendButtons(this.env, c.wa_id, t(lang, 'price'), TEXT[lang].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
+      if (x?.price || (x?.kind === 'question' && x?.price) || (x?.kind === 'question' && x?.commitment) || DISCOUNT_RE.test(text) || isPriceAsk(text)) {
+        if (x?.commitment || DISCOUNT_RE.test(text)) {
+          await this.escalate(text, x?.question_en || text, { kind: 'decision' });
+          const resp = formatDiscountResponse(lang);
+          if (step === 'done') await this.say(resp);
+          else await this.ask('', resp);
+          return;
+        }
+        const priceText = c.service === 'signage' || /\b(?:signage|screens?)\b/i.test(text) ? signagePrice(lang) : null;   // the published per-screen model, only in a language it is proofread in
+        if (priceText) {
+          if (step === 'done') await this.say(priceText);
+          else await this.ask('', priceText);
+          return;
+        }
+
+        const isGeneralPriceInquiry = (x?.question_category === 'educational' || x?.question_category === 'consultative_advice')
+          && !isPriceAsk(text) && !/\b(how much|cost|rate|price|quote|pricing)\b/i.test(text);
+
+        if (isGeneralPriceInquiry) {
+          const explainer = formatPricingExplainer(lang, c.service, c.fields.business);
+          if (step === 'done') await this.say(explainer);
+          else await this.ask('', explainer);
+          return;
+        }
+
+        c.fields.price_asked = clip(text, 300);
+        await this.escalate(text, x?.question_en || text, { kind: 'price' });
+        c.fields.last_prompt = 'call_offer';
+        await sendButtons(this.env, c.wa_id, await this.priceOffer(lang), TEXT[lang].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
         if (step !== 'done') {
           c.step = nextStep(c);
           if (c.step === 'done') { await this.alertTeam('complete'); await this.showWork().catch((e) => console.error('[bot] work list failed', String(e))); }
@@ -1116,25 +1996,109 @@ class Turn {
         await this.escalate(text, `Not understood (twice): "${clip(text, 300)}". What do they mean, and what should we reply?`, { kind: 'question' });
         prefix = t(lang, 'checking');
       } else delete c.fields.unclear;
-      if (x.kind === 'question' && x.question_en) prefix = await this.answerOrAsk(text, x.question_en, x.commitment);
+      if (x.kind === 'recall_memory') {
+        const memory = formatProjectMemory(lang, c.fields, c.service);
+        if (step === 'done' || c.alerted_at) await this.say(memory);
+        else await this.ask('', memory);
+        return;
+      }
+      if (x.kind === 'correct_requirement') {
+        const correction = x.need_en?.trim() || text.trim();
+        c.fields.requirements_log = c.fields.requirements_log || [];
+        c.fields.requirements_log.push({ at: iso(this.now), action: 'correct', note: correction });
+        c.fields.notes = join(c.fields.notes, `Scope correction: ${correction}`, 1000);
+        await this.saveLead();
+        if (c.alerted_at || step === 'done') {
+          await toTeam(this.env, this.now, `#${c.code} updated project requirements: "${clip(text, 300)}"`, { wa_id: c.wa_id });
+        }
+        await this.say(t(lang, 'requirementUpdated'));
+        if (step !== 'done') await this.ask();
+        return;
+      }
+      if (x.kind === 'question' && x.question_en) prefix = await this.answerOrAsk(text, x.question_en, x.commitment, x.question_category, x.price);
       else if (x.kind === 'person') { c.fields.person_at = iso(this.now); await this.alertTeam('person'); prefix = t(lang, 'person'); }
       else if (x.kind === 'off_topic') prefix = t(lang, 'offTopic');
     }
-    const isSubstantive = x?.kind === 'add_requirement' || (!x && SUBSTANTIVE_REQUIREMENT.test(text) && text.trim().length >= 10 && !WAIT_ASK.test(text) && !GREETING_ASK.test(text) && !ACK.test(text));
+    if (!x && (DISCOUNT_RE.test(text) || (isPriceAsk(text) && COMMITMENT_RE.test(text)))) {
+      await this.escalate(text, text, { kind: 'decision' });
+      const resp = DISCOUNT_RE.test(text) ? formatDiscountResponse(lang) : t(lang, 'checking');
+      if (step === 'done') await this.say(resp);
+      else await this.ask('', resp);
+      return;
+    }
+    // No AI read it: a correction is kept as they wrote it for the team, and "updated" is said only if a requirement really changed.
+    if (!x && CORRECT_REQUIREMENT_RE.test(text)) { await this.correctWithoutAi(text, step, lang); return; }
+    if (!x && step !== 'done' && isPriceAsk(text)) c.fields.price_asked = clip(text, 300);   // the call offer follows the brief
+    const isLangCommand = LANG_ASK.test(text) || DIRECT_LANG_SWITCH.test(text);
+    const isSubstantive = (x?.kind === 'add_requirement' && !!x.need_en?.trim())
+      || (!x && !isLangCommand && SUBSTANTIVE_REQUIREMENT.test(text)
+          && !CHANGE_PROJECT_ASK.test(text) && !MORE_QUOTE_ASK.test(text)
+          && !STATUS_ASK.test(text) && !PRESENCE_ASK.test(text) && !WAIT_ASK.test(text)
+          && !COMPLAINT_NO_CONTACT_ASK.test(text) && !isPriceAsk(text)
+          && !AFFIRM_RE.test(text) && !NEGATE_RE.test(text) && !CANCEL_ASK.test(text) && !PERSON_ASK.test(text));
+    const isQuestionInterruption = x?.kind === 'question' || x?.kind === 'person' || x?.kind === 'off_topic';
+    if (isQuestionInterruption && prefix) {
+      if (step === 'done') {
+        await this.say(prefix);
+      } else {
+        await this.ask('', prefix);
+      }
+      return;
+    }
     const plain = (!x || x.kind === 'answer') && !ACK.test(text) && !GREETING_ASK.test(text);
     const filled = JSON.stringify(FIELDS.map((f) => c.fields[f])) !== before;
     // With no AI (or when it found nothing), the message answers the question we asked.
     // ...also at the service question and websites, even when it filled something else too
     const own = step === 'details' || step === 'refs';
-    if (plain && (!filled || own) && step !== 'done' && !c.fields[step]) c.fields[step] = clip(text, step === 'need' ? 1000 : own ? 600 : 200);
+    if (plain && (!filled || own) && step !== 'done' && !c.fields[step]) {
+      if (step === 'name' && (shortInputs.length > 0 || /\b(?:pages?|website|app|seo|travel|agency|shop|online|payment|bot|software|ask|call|contact|please|urgent)\b/i.test(text) || words(text) > 5)) {
+        // requirement text, a request or a long sentence is not a name: the question is asked again (the WhatsApp profile name is never copied in as theirs)
+      } else if (step === 'timeline') {
+        if (/\b(?:asap|soon|urgent|month|weeks?|days?|by\s+[a-z]+|ready\s+in|exploring)\b/i.test(text)) {
+          c.fields.timeline = clip(text, 120);
+        }
+      } else {
+        c.fields[step] = clip(text, step === 'need' ? 1000 : own ? 600 : 200);
+      }
+      if (step === 'need') {
+        const inf = clearService(text) || (serviceFromText(text) !== 'other' ? serviceFromText(text) : undefined);
+        if (inf && (!c.service || c.service === 'other')) c.service = inf;
+        if (c.fields.business && c.fields.need) {
+          const b = c.fields.business.trim();
+          const n = c.fields.need.trim();
+          if (/^(?:build|create|make|need|want|develop|get)?\s*(?:a\s+)?(?:web\s?site|site|web\s?app|app|software|system|portal)[.!]?$/i.test(n) && !n.toLowerCase().includes(b.toLowerCase())) {
+            const serviceNoun = c.service === 'app' ? 'web app' : 'website';
+            c.fields.need = `${b} ${serviceNoun}`;
+          }
+        }
+      }
+    }
     if (step === 'done') {
-      if (PRICE_ASK.test(text) || (x && x.price && !x.commitment)) {
+      if (DISCOUNT_RE.test(text) || (x && x.commitment && x.price)) {
+        await this.escalate(text, x?.question_en || text, { kind: 'decision' });
+        await this.say(formatDiscountResponse(lang));
+        return;
+      }
+      if (isPriceAsk(text) || (x && x.price)) {
+        const priceText = c.service === 'signage' || /\b(?:signage|screens?)\b/i.test(text) ? signagePrice(lang) : null;   // the published per-screen model, only in a language it is proofread in
+        if (priceText) {
+          await this.say(priceText);
+          return;
+        }
+        const isGeneralPriceInquiry = (x?.question_category === 'educational' || x?.question_category === 'consultative_advice')
+          && !isPriceAsk(text) && !/\b(how much|cost|rate|price|quote|pricing)\b/i.test(text);
+        if (isGeneralPriceInquiry) {
+          await this.say(formatPricingExplainer(lang, c.service, c.fields.business));
+          return;
+        }
         await this.escalate(text, x?.question_en || text, { kind: 'price' });
-        await sendButtons(this.env, c.wa_id, t(lang, 'price'), TEXT[lang].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
+        c.fields.last_prompt = 'call_offer';
+        await sendButtons(this.env, c.wa_id, await this.priceOffer(lang), TEXT[lang].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
         return;
       }
       if (isSubstantive) {
-        c.fields.notes = join(c.fields.notes, text);
+        const noteText = x?.need_en?.trim() || text.trim();
+        c.fields.notes = join(c.fields.notes, noteText);
         await this.saveLead();
         prefix ||= t(lang, 'noted');
       } else if (!prefix && !ACK.test(text)) {
@@ -1146,47 +2110,120 @@ class Turn {
       await this.refer().catch((e) => console.error('[bot] referral not sent', String(e)));
       return;
     }
+    if (!prefix && (x?.business || x?.service || x?.need_en || (x?.requirements && x.requirements.length > 0))) {
+      prefix = buildContextualAck(lang, c.service, c.fields.business);
+    }
     await this.advance(prefix);
   }
 
-  private async answerOrAsk(original: string, questionEn: string, commitment: boolean): Promise<string> {
-    const c = this.c;
-    if (!commitment) {
-      const v = await embed(this.env, questionEn);
-      const found = v ? await sb<Knowledge>(this.env, 'POST', 'rpc/match_knowledge',
-        { query_embedding: vec(v), match_threshold: MATCH, match_count: 3 }).catch(() => []) : [];
-      // Wins only break near-ties (within 0.02 of the closest); a looser answer never wins on them.
-      const best = Math.max(0, ...found.map((k) => k.similarity ?? 0)), matches = found;
-      const top = found.filter((k) => (k.similarity ?? 0) >= best - 0.02).sort((a, b) => score(b) - score(a))[0];
-      const sure = (top?.similarity ?? 0) >= SURE;
-      // A close match already has the approved words: English as written, other languages from
-      // the translations the team approved. No AI call, the same answer every time.
-      let answer = !sure ? undefined : !c.lang || c.lang === 'en' ? top.answer_en : top.translations_ok ? top.translations?.[c.lang] : undefined;
-      let answerEn: string | undefined = top?.answer_en;
-      if (!answer) {
-        // The client's words go in as one JSON string, so they can't pose as facts or approved answers.
-        const r = await this.ai<{ answer: string; answer_en: string }>({
-          system: answerPrompt(c.lang ?? 'en', await this.tone()), schema: ANSWER_SCHEMA, name: 'answer',
-          user: JSON.stringify({ facts: FACTS, approved_answers: matches.map((k) => ({ q: k.question_en, a: k.answer_en })), client_question: original }),
-        }, writer(c.lang));
-        answer = r?.answer.trim(); answerEn = r?.answer_en.trim() || answer;
+  /** The call offer's text. A price asked about a service with published, approved packages gets those ranges as an estimate
+   *  (fixed text, never AI-written, never a draft); otherwise just "a fixed written quote after a call". MR Signage keeps its
+   *  per-screen model (a bare range would hide that it is per screen per month). */
+  private async priceOffer(lang: Lang | null): Promise<string> {
+    const l = lang ?? 'en', key = this.c.service;
+    try {
+      if (key && key !== 'other' && key !== 'signage') {
+        const packages = (await loadServicePackages(this.env.DB, key)).filter((p) => p.maxPrice > 0);
+        if (packages.length) return packageRanges(l, packages);
       }
-      if (answer && !MONEY.test(answer) && !MONEY.test(answerEn ?? '')) {
-        // Sent straight away only when an approved answer matches closely and training is over;
-        // otherwise the team gets the draft: one tap sends it, and that approval teaches the bot.
-        if (sure && !(await training(this.env, this.now))) {
-          await sb(this.env, 'POST', 'questions?on_conflict=wamid', {
-            wa_id: c.wa_id, wamid: this.wamid || null, question: original, question_en: questionEn, status: 'answered', kind: 'auto',
-            answer: clip(answer, 600), answered_by: 'bot', answered_at: iso(this.now), knowledge_id: top.id,
-          }, 'resolution=ignore-duplicates,return=minimal');
-          return answer;                                                     // whole: the approved words are never cut
-        }
-        // A draft of an approved answer keeps its id: Send then teaches nothing new (no duplicate).
-        await this.escalate(original, questionEn, { kind: 'draft', draft: clip(answer, 700), draft_en: clip(answerEn ?? answer, 700), knowledge_id: sure ? top.id : null });
-        return t(c.lang, 'checking');
+    } catch (e) { console.error('[bot] package ranges not used', String(e)); }   // an unreadable row never blocks the call offer
+    return t(l, 'price');
+  }
+
+  /** A price asked on its own (or a date / discount for their own project): the team answers; the client is told so, or offered a call. */
+  private async priceReply(text: string, step: Field | 'done', lang: Lang) {
+    const c = this.c;
+    if (DISCOUNT_RE.test(text) || COMMITMENT_RE.test(text)) {
+      await this.escalate(text, text, { kind: 'decision' });
+      const resp = DISCOUNT_RE.test(text) ? formatDiscountResponse(lang) : t(lang, 'checking');
+      if (step === 'done') await this.say(resp);
+      else await this.ask('', resp);
+      return;
+    }
+    // MR Signage has a published model (monthly, per screen, no number); only in a language it is proofread in
+    const published = c.service === 'signage' || /\b(?:signage|screens?)\b/i.test(text) ? signagePrice(lang) : null;
+    if (published) {
+      if (step === 'done') await this.say(published);
+      else await this.ask('', published);
+      return;
+    }
+    c.fields.price_asked = clip(text, 300);
+    await this.escalate(text, text, { kind: 'price' });
+    c.fields.last_prompt = 'call_offer';
+    await sendButtons(this.env, c.wa_id, await this.priceOffer(lang), TEXT[lang].callBtn.map((title, i) => ({ id: `call:${i ? 'n' : 'y'}`, title })));
+  }
+
+  /** A correction no AI read ("remove online payment"): kept word for word for the team. A requirement is changed only where a
+   *  rule can read it; otherwise the client is told it was noted for the team, never that their requirements were updated. */
+  private async correctWithoutAi(text: string, step: Field | 'done', lang: Lang) {
+    const c = this.c, said = clip(text.trim(), 300);
+    c.fields.requirements_log = c.fields.requirements_log || [];
+    c.fields.requirements_log.push({ at: iso(this.now), action: 'correct', note: said });
+    c.fields.notes = join(c.fields.notes, `Scope correction: ${said}`, 1000);
+    const shortInputs = resolveAllShortInputs(text, { lastFieldAsked: c.fields.discovery_next, service: c.service, business: c.fields.business });
+    for (const input of shortInputs) {
+      if (input.field_key === 'page_count') {
+        c.fields.page_count = input.value;
+        c.fields.details = c.fields.details && !c.fields.details.includes(`${input.value} pages`)
+          ? `${c.fields.details.replace(/\b\d+\s+pages\b/g, '')}; ${input.value} pages`.replace(/^;\s*/, '')
+          : `${input.value} pages`;
       }
     }
-    await this.escalate(original, questionEn, { kind: commitment ? 'decision' : 'question' });
+    if (c.service) {
+      const service = await conversationService(this.env.DB, c.service).catch(() => null);
+      const project = service ? await this.project() : null;
+      if (service && project) await persistConversationRequirements(this.env.DB, project, c.wa_id, this.wamid, shortInputs);
+    }
+    await this.saveLead();
+    if (c.alerted_at || step === 'done') {
+      await toTeam(this.env, this.now, `#${c.code} updated project requirements: "${clip(text, 300)}"`, { wa_id: c.wa_id });
+    }
+    await this.say(t(lang, shortInputs.length ? 'requirementUpdated' : 'noted'));
+    if (step !== 'done') await this.ask();
+  }
+
+  private async answerOrAsk(original: string, questionEn: string, commitment: boolean, aiCategory?: string | null, isPrice = false): Promise<string> {
+    const c = this.c;
+    const v = await embed(this.env, questionEn);
+    const found = v ? await sb<Knowledge>(this.env, 'POST', 'rpc/match_knowledge',
+      { query_embedding: vec(v), match_threshold: MATCH, match_count: 3 }).catch(() => []) : [];
+    // Wins only break near-ties (within 0.02 of the closest); a looser answer never wins on them.
+    const best = Math.max(0, ...found.map((k) => k.similarity ?? 0)), matches = found;
+    const top = found.filter((k) => (k.similarity ?? 0) >= best - 0.02).sort((a, b) => score(b) - score(a))[0];
+    const sure = (top?.similarity ?? 0) >= SURE;
+
+    const category = classifyQuestion(original, questionEn, aiCategory, commitment, isPrice, sure || !!top);
+
+    if (category === 'authorization_required' || commitment) {
+      await this.escalate(original, questionEn, { kind: commitment ? 'decision' : 'question' });
+      return t(c.lang, 'checking');
+    }
+
+    let answer = !sure ? undefined : !c.lang || c.lang === 'en' ? top.answer_en : top.translations_ok ? top.translations?.[c.lang] : undefined;
+    let answerEn: string | undefined = top?.answer_en;
+    if (!answer) {
+      const r = await this.ai<{ answer: string; answer_en: string }>({
+        system: answerPrompt(c.lang ?? 'en', await this.tone()), schema: ANSWER_SCHEMA, name: 'answer',
+        user: JSON.stringify({ facts: FACTS, approved_answers: matches.map((k) => ({ q: k.question_en, a: k.answer_en })), client_question: original }),
+      }, writer(c.lang));
+      answer = r?.answer.trim(); answerEn = r?.answer_en.trim() || answer;
+    }
+
+    if (answer && !MONEY.test(answer) && !MONEY.test(answerEn ?? '')) {
+      const inTraining = await training(this.env, this.now);
+      const isAutoAnswer = !inTraining && (category === 'educational' || category === 'consultative_advice' || (category === 'company_fact' && sure));
+      if (isAutoAnswer) {
+        await sb(this.env, 'POST', 'questions?on_conflict=wamid', {
+          wa_id: c.wa_id, wamid: this.wamid || null, question: original, question_en: questionEn, status: 'answered', kind: 'auto',
+          answer: clip(answer, 600), answered_by: 'bot', answered_at: iso(this.now), knowledge_id: top?.id || null,
+        }, 'resolution=ignore-duplicates,return=minimal');
+        return answer;
+      }
+      await this.escalate(original, questionEn, { kind: 'draft', draft: clip(answer, 700), draft_en: clip(answerEn ?? answer, 700), knowledge_id: top?.id || null });
+      return t(c.lang, 'checking');
+    }
+
+    await this.escalate(original, questionEn, { kind: 'question' });
     return t(c.lang, 'checking');
   }
 
@@ -1216,7 +2253,7 @@ class Turn {
     const sent = await alertTurns(this.env, this.now, { wa_id: c.wa_id, question_id: question.id, service: c.service }, body,
       { wa_id: c.wa_id, question_id: question.id },
       o.draft ? [{ id: `dr:s:${question.id}`, title: 'Send' }, { id: `dr:w:${question.id}`, title: 'Write my own' }] : undefined);
-    if (!sent) console.error(`[bot] question #${c.code} reached no team member (TEAM_WHATSAPP, template?)`);
+    if (!sent) console.error(`[bot] question #${c.code} reached no team member (no verified team member, template?)`);
     else await this.alerted();
   }
 
@@ -1249,10 +2286,29 @@ class Turn {
    *  (They were alerted when the client said yes; this says how, and anything to know.) */
   private async callByTeam(note = '') {
     const c = this.c, how = c.fields.call_how;
+    c.fields.meeting_status = 'awaiting_team_availability';
     if (note || !c.fields.arrange_at || Date.parse(c.fields.arrange_at) < this.now - DAY) {   // once a day, unless there is news
       c.fields.arrange_at = iso(this.now);
-      await toTeam(this.env, this.now, `#${c.code} 📞 ${who(c)} wants ${how ? `a ${HOW_LABEL[how]}` : 'a call'}: please arrange the time with them.`
-        + `${note ? ` ${note}` : ''}${c.phone ? `\nWhatsApp: wa.me/${c.phone}` : ''}`, { wa_id: c.wa_id }, (await route(this.env, this.now, c.service)).all);
+      const candidateSlots = openSlots(this.now, [], 3, 2);
+      const teamMsg = `#${c.code} 📞 ${who(c)} wants ${how ? `a ${HOW_LABEL[how]}` : 'a call'}: please arrange the time with them.`
+        + `${note ? ` ${note}` : ''}${c.phone ? `\nWhatsApp: wa.me/${c.phone}` : ''}`;
+      const routed = (await route(this.env, this.now, c.service)).all;
+      if (candidateSlots.length && routed.length) {
+        c.fields.team_meeting_poll = {
+          expires_at: iso(this.now + 4 * HOUR),
+          slots: candidateSlots,
+        };
+        const buttons = [
+          ...candidateSlots.map((ms) => ({
+            id: `tslot:${c.code}:${Math.round(ms / MIN)}`,
+            title: clip(slotTime('en').format(new Date(ms)), 20),
+          })),
+          { id: `tslot:${c.code}:other`, title: 'Another time' },
+        ];
+        await toTeam(this.env, this.now, `${teamMsg}\n\nWhen are you free? Tap a slot:`, { wa_id: c.wa_id }, routed, buttons);
+      } else {
+        await toTeam(this.env, this.now, teamMsg, { wa_id: c.wa_id }, routed);
+      }
     }
     await this.say(t(c.lang, 'callSoon'));
   }
@@ -1297,6 +2353,25 @@ class Turn {
     }
     await sb(this.env, 'PATCH', `calls?id=eq.${mine.id}`, { event_id: ev.id, meet: ev.meet, how }, 'return=minimal');
     const replaced = await this.dropCalls(start);
+    c.fields.meeting_status = 'confirmed';
+    const project = await this.project();
+    if (this.env.DB && project) {
+      await this.env.DB.prepare(`
+        INSERT INTO meeting_reservations (id, project_id, customer_id, format, assigned_team_member, start_at, end_at, google_event_id, meet_link, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', datetime('now'), datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET google_event_id = excluded.google_event_id, meet_link = excluded.meet_link, status = 'confirmed', updated_at = datetime('now')
+      `).bind(
+        `LF-M-${mine.id}`,
+        project.id,
+        project.customer_id,
+        how === 'meet' ? 'google_meet' : how === 'wa' ? 'whatsapp_call' : 'phone_call',
+        this.env.CALENDAR_ID || 'primary',
+        new Date(start).toISOString(),
+        new Date(start + 30 * MIN).toISOString(),
+        ev.id,
+        ev.meet
+      ).run().catch((e) => console.warn('[bot] meeting reservation sync failed', String(e)));
+    }
     await this.sayBooked(start, how, ev.meet);
     await this.saveLead();
     await toTeam(this.env, this.now, [`#${c.code} 📅 call booked: ${istTime(start)} · ${HOW_LABEL[how]}`, `Name: ${who(c)}`,
@@ -1416,15 +2491,21 @@ class Turn {
   private async alertTeam(why: Alert, said = '') {
     const c = this.c;
     if (why === 'complete' && c.alerted_at) return 1;
+    if (why === 'complete' && c.lead_saved) {                                // the cron (waLeads) may have told the team already
+      count(this.env);
+      const told = await this.env.DB.prepare('SELECT 1 AS x FROM leads WHERE id = ? AND brief IS NOT NULL AND wa_alerted_at IS NOT NULL').bind(c.lead_id).first().catch(() => null);
+      if (told) { c.alerted_at = iso(this.now); return 1; }
+    }
     await this.saveLead(why === 'complete' ? await this.briefDoc() : undefined);   // stored before its notification
     const f = c.fields, hot = leadScore(c) === 'hot', urgent = why === 'upset' || why === 'urgent';
     const everyone = urgent || (why !== 'call' && hot);                      // hot leads: everyone at once (the bot carries on)
-    const sent = await alertTurns(this.env, this.now, { wa_id: c.wa_id, service: c.service }, [
-      `#${c.code} ${hot ? '🔥 ' : ''}${ALERT_HEAD[why]}`,
+    const isTestSender = (c.fields as Record<string, unknown>).is_test_mode || (this.env.DB ? await this.env.DB.prepare("SELECT at FROM bot_limits WHERE key IN (?, ?) AND at > ?")
+      .bind(`admin_test_customer:${c.wa_id}`, `owner_test_customer:${c.wa_id}`, this.now).first<{ at: number }>().catch(() => null) : null);
+    const headPrefix = isTestSender ? '🧪 [TEST INTAKE - DO NOT CALL] ' : '';
+    const alertBody = [
+      `${headPrefix}#${c.code} ${hot ? '🔥 ' : ''}${ALERT_HEAD[why]}`,
       `Name: ${f.name || c.profile_name || '-'}`, `Business: ${f.business || '-'}`, `Service: ${serviceLabel(c)}`,
-      c.phone ? `${channelOf(c.wa_id) === 'whatsapp' ? '' : `${CHANNEL_LABEL[channelOf(c.wa_id)]} · `}WhatsApp: wa.me/${c.phone}`
-        : channelOf(c.wa_id) === 'whatsapp' ? 'WhatsApp: no phone number shared (username)'
-        : `${CHANNEL_LABEL[channelOf(c.wa_id)]}: no phone number (reply to this message: the bot passes it on)`,
+      reachLine(c),
       ...(f.email ? [`Email: ${f.email}`] : []),
       ...(said ? [`Message: "${clip(said, 300)}"`] : []),
       `Timeline: ${f.timeline || '-'}`, `Language: ${langName(c.lang)}`,
@@ -1437,8 +2518,11 @@ class Turn {
       '', urgent
         ? `The bot has stopped. Reply to this message to talk to them; "#${c.code} bot" hands back to the bot.`
         : 'Reply to this message to write to the client.',
-    ].join('\n'), { wa_id: c.wa_id }, undefined, everyone);
-    if (!sent) console.error(`[bot] lead #${c.code} reached no team member (TEAM_WHATSAPP, template?); retried on their next message`);
+    ].join('\n');
+    const sent = isTestSender
+      ? await toTeam(this.env, this.now, alertBody, { wa_id: c.wa_id }, [c.wa_id])
+      : await alertTurns(this.env, this.now, { wa_id: c.wa_id, service: c.service }, alertBody, { wa_id: c.wa_id }, undefined, everyone);
+    if (!sent) console.error(`[bot] lead #${c.code} reached no team member (no verified team member, template?); retried on their next message`);
     else if (why === 'complete') c.alerted_at = iso(this.now);
     if (sent) await this.alerted();
     return sent;
@@ -1455,11 +2539,14 @@ class Turn {
    *  Inserted once per enquiry; later turns only update it, so a lead deleted in the admin stays deleted. */
   async saveLead(doc?: string) {
     const c = this.c, f = c.fields;
+    const isTestSender = (c.fields as Record<string, unknown>).is_test_mode || (this.env.DB ? await this.env.DB.prepare("SELECT at FROM bot_limits WHERE key IN (?, ?) AND at > ?")
+      .bind(`admin_test_customer:${c.wa_id}`, `owner_test_customer:${c.wa_id}`, this.now).first<{ at: number }>().catch(() => null) : null);
+    const pageVal = isTestSender ? '[TEST INTAKE]' : (f.page ?? null);
     const message = [f.business && `Business: ${f.business}`, f.need && `Need: ${f.need}`, shown(f.details) && `Details: ${f.details}`,
       shown(f.refs) && `Websites they like: ${f.refs}`, f.timeline && `Timeline: ${f.timeline}`, f.email && `Email: ${f.email}`, f.notes && `Notes: ${f.notes}`]
       .filter(Boolean).join('\n') || null;
     const values = [f.name || c.profile_name || null, c.phone ? `+${c.phone}` : null, serviceByKey(c.service ?? '')?.lead ?? null, message,
-      c.lang ? langName(c.lang) : null, f.files?.length ? JSON.stringify(f.files) : null, leadScore(c), f.page ?? null, doc ?? null];
+      c.lang ? langName(c.lang) : null, f.files?.length ? JSON.stringify(f.files) : null, leadScore(c), pageVal, doc ?? null];
     count(this.env);
     const r = await (c.lead_saved
       ? this.env.DB.prepare('UPDATE leads SET name = ?, phone = ?, service = ?, message = ?, language = ?, files = ?, score = ?, page = COALESCE(page, ?), brief = COALESCE(?, brief) WHERE id = ?').bind(...values, c.lead_id)
@@ -1471,10 +2558,31 @@ class Turn {
       if (f.files?.length) { await dropFiles(this.env, `leads/${c.lead_id}/`); delete f.files; }
     }
     c.lead_saved = true;
+    if (c.service && !f.lead_gone) await this.project();
+  }
+
+  /** The verified sender and current enquiry pin CRM identity; never guess a latest project. */
+  private async project() {
+    const c = this.c;
+    if (!c.service || c.fields.lead_gone) return null;
+    try {
+      const project = await ensureConversationProject(this.env.DB, { waId: c.wa_id, phone: c.phone, leadId: c.lead_id,
+        name: c.fields.name || c.profile_name, lang: c.lang, serviceKey: c.service, brief: c.fields.need, timeline: c.fields.timeline });
+      if (project) { c.fields.project_id = project.id; c.fields.customer_id = project.customer_id; }
+      return project;
+    } catch { console.warn('[bot] structured CRM unavailable; enquiry retained'); return null; }
   }
 }
 
 /* =================================================================================== team */
+
+/** How the team can reach a client outside the bot: their number, or (no number) a reply to the alert. */
+const reachLine = (c: Pick<Contact, 'wa_id' | 'phone'>) => {
+  const ch = channelOf(c.wa_id);
+  return c.phone ? `${ch === 'whatsapp' ? '' : `${CHANNEL_LABEL[ch]} · `}WhatsApp: wa.me/${c.phone}`
+    : ch === 'whatsapp' ? 'WhatsApp: no phone number shared (username)'
+    : `${CHANNEL_LABEL[ch]}: no phone number (reply to this message: the bot passes it on)`;
+};
 
 /** A message to team members (all by default), each checked against their 24-hour window:
  *  free-form when they wrote to the bot in the last 23 hours, else the approved template.
@@ -1515,17 +2623,17 @@ type Button = { id: string; title: string };
 interface Seat { id: string; name: string; services: string[]; status: 'free' | 'busy' | 'off'; until: string | null }
 interface Pass { id: number; wa_id: string | null; lead_id: string | null; question_id: number | null; body: string; link: Link; buttons: Button[] | null; later: string[]; created_at: string }
 
-/** The team as the bot routes it: TEAM_WHATSAPP with Admin → Team's names, services and status
- *  (D1 bot_team); a busy or off that has run out is free again. */
+/** The team as the bot routes it: the staff (active, verified Admin → Team members) with their services and status from D1 bot_team;
+ *  a bot_team row of any other number is never used, so such a number is never alerted. A busy or off that has run out is free again. */
 async function roster(env: Env, now: number): Promise<Seat[]> {
   if (env.run?.roster) return env.run.roster as Seat[];                     // once a run ("busy" clears it)
+  await resolveOwnerPhones(env);                                            // (cached) the staff: no caller can skip it
   count(env);
   const rows = (await env.DB.prepare('SELECT whatsapp, name, services, status, status_until FROM bot_team')
     .all<{ whatsapp: string; name: string; services: string; status: Seat['status']; status_until: string | null }>()
     .catch(() => ({ results: [] as never[] }))).results;                   // before migration 0013: everyone free
   const by = new Map(rows.map((r) => [r.whatsapp, r]));
-  const allIds = new Set([...teamIds(env), ...rows.map((r) => r.whatsapp)]);
-  const team: Seat[] = [...allIds].map((id) => {
+  const team: Seat[] = [...teamIds(env)].map((id) => {
     const r = by.get(id), over = !!r?.status_until && Date.parse(r.status_until) <= now;
     let services: string[] = [];
     try { const v: unknown = JSON.parse(r?.services ?? '[]'); if (Array.isArray(v)) services = v.map(String); } catch { /* none */ }
@@ -1625,7 +2733,7 @@ const istTime = (ms: number) => istFormat.format(new Date(ms));
 async function whoIsOn(env: Env, now: number) {
   const team = await roster(env, now);
   return team.length ? ['Team alerts:', ...team.map((m) => `• ${m.name}: ${m.status}${m.until ? ` until ${istTime(Date.parse(m.until))}` : ''}`
-    + (m.services.length ? ` · first for ${m.services.join(', ')}` : ''))].join('\n') : 'No team numbers are set (TEAM_WHATSAPP).';
+    + (m.services.length ? ` · first for ${m.services.join(', ')}` : ''))].join('\n') : 'No team member is verified yet (Admin → Team).';
 }
 
 async function storeOut(env: Env, now: number, wamid: string, member: string, body: string, link: { wa_id?: string; question_id?: number; knowledge_id?: number }) {
@@ -1637,12 +2745,51 @@ async function storeOut(env: Env, now: number, wamid: string, member: string, bo
 
 const HELP = 'Reply (swipe right) to a question or lead message to answer it, or start with #CODE then your message.\n"#CODE take" = chat with the client yourself, "#CODE bot" = hand back to the bot, "#CODE unblock" = undo a block, "#CODE update: …" = a project update in their language.\n"#CODE quote <link>", "#CODE pay 5000" = send a quote or an advance payment link.\n"busy", "busy 1h", "off", "free" = who gets alerts first; "who" = everyone\'s status.\n"phrase mg: ethra aakum = how much will it cost" = teach the bot a regional phrase; "phrases" = the list.';
 
-async function handleTeam(env: Env, m: Msg, now: number, about: About = {}) {
-  const member = m.team!, text = (m.body ?? '').trim();
+export async function handleTeam(env: Env, m: Msg, now: number, about: About = {}) {
+  await resolveOwnerPhones(env, true);
+  const member = m.team!;
+  let text = (m.body ?? '').trim();
   const reply = async (body: string, link: { wa_id?: string; knowledge_id?: number; question_id?: number } = {}) => {
     const id = await sendText(env, member, body);
     if (id && (link.wa_id || link.knowledge_id || link.question_id)) await storeOut(env, now, id, member, body, link);
   };
+
+  // Intercept /dev commands before ordinary team-command fallback, strictly authenticating owner
+  if (/^\/dev(?:\s|$)/i.test(text)) {
+    if (isOwner(env, member)) {
+      await runDeveloperCommand(env, m, now);
+      return;
+    } else {
+      await reply('⛔ Developer Bridge commands are restricted to verified LegitForge staff.');
+      return;
+    }
+  }
+
+  // Intercept /team commands
+  if (/^\/team(?:\s|$)/i.test(text)) {
+    const handled = await handleTeamCommand(env, now, member, text, reply);
+    if (handled) return;
+  }
+
+  const permission = await getTeamMemberRole(env, member);
+  if (!permission) {
+    return reply('This number is not authorized for team operations. Ask an admin to add your number in Admin → Team.');
+  }
+
+  // Intercept team meeting availability poll responses
+  const mtg = /^mtg_(accept|decline):(.+)$/.exec(m.reply_id ?? '');
+  if (mtg) {
+    const action = mtg[1] as 'accept' | 'decline';
+    const resId = mtg[2];
+    const voteRes = await handleTeamMeetingVote(env, member, action, resId, { phone: member, name: 'Client' });
+    return reply(voteRes.message);
+  }
+
+  // Intercept customer intake polls tapped from an admin/team account to protect security boundaries
+  const custPoll = /^((svc|lang|tl|biz|pref|how|call|ret|skip|slot):.*)$/.exec(m.reply_id ?? '');
+  if (custPoll) {
+    return reply('ℹ️ Admin Notice: You are registered as an Owner/Team Member. Onboarding polls are reserved for customer inquiries.\n\nTo test customer intake flows safely without polluting admin records, please use a separate non-team test phone.');
+  }
 
   const kb = /^kb:([aer]):(\d+)$/.exec(m.reply_id ?? '');
   if (kb) return review(env, now, member, kb[1] as 'a' | 'e' | 'r', Number(kb[2]), reply);
@@ -1681,10 +2828,44 @@ async function handleTeam(env: Env, m: Msg, now: number, about: About = {}) {
     return reply('Reply to this message with your answer.', { wa_id: question.wa_id, question_id: question.id });
   }
 
+  const ts = /^tslot:([A-Z0-9]{5}):(\d+|other)$/.exec(m.reply_id ?? '');
+  if (ts) {
+    const targetCode = ts[1];
+    const slotMin = ts[2];
+    const [client] = await sb<Contact>(env, 'GET', `contacts?code=eq.${q(targetCode)}`);
+    if (!client) return reply(`Client #${targetCode} is no longer found.`);
+    const pending = client.fields.team_meeting_poll;
+    if (!pending || Date.parse(pending.expires_at) <= now || (slotMin !== 'other' && !pending.slots.includes(Number(slotMin) * MIN))) {
+      return reply('That availability request has expired or the selected time was not offered.');
+    }
+    about.wa_id = client.wa_id;
+    if (slotMin !== 'other') {
+      const slotMs = Number(slotMin) * MIN;
+      client.fields.meeting_status = 'options_proposed';
+      client.fields.team_confirmed_slot = slotMs;
+      await sb(env, 'PATCH', `contacts?wa_id=eq.${q(client.wa_id)}`, { fields: client.fields }, 'return=minimal');
+      const timeStr = slotFormat(client.lang ?? 'en').format(new Date(slotMs));
+      const clientMsg = client.lang === 'ml'
+        ? `ഞങ്ങളുടെ ടീം സമയം സ്ഥിരീകരിച്ചിട്ടുണ്ട്: ${timeStr} (ഇന്ത്യൻ സമയം). ഈ സമയം നിങ്ങൾക്ക് സൗകര്യപ്രദമാണോ?`
+        : client.lang === 'mg'
+        ? `Team time confirm cheythittund: ${timeStr} (IST). Ee time ok aano?`
+        : client.lang === 'hi'
+        ? `हमारी टीम ने समय कन्फर्म किया है: ${timeStr} (IST)। क्या यह समय आपके लिए सही है?`
+        : `Our team has confirmed availability for ${timeStr} (India time). Does this time work for you?`;
+      await sendButtons(env, client.wa_id, clientMsg, [
+        { id: `slot:${Math.round(slotMs / MIN)}`, title: 'Confirm time' },
+        { id: 'slot:other', title: 'Another time' },
+      ]);
+      return reply(`Noted! Proposing ${istTime(slotMs)} to client #${targetCode}.`, { wa_id: client.wa_id });
+    }
+    return reply(`Noted for #${targetCode}. Please arrange a time directly.`, { wa_id: client.wa_id });
+  }
+
   // Status words, sent on their own (not as a reply to an alert).
   const st = /^(busy|off|free|back|available)(?:\s+(\d{1,3})\s*(m|mins?|minutes?|h|hrs?|hours?|d|days?))?[\s.!]*$/i.exec(text);
   if (st && !m.ctx_id) return setStatus(env, now, member, st, reply);
   if (/^(who|status)[\s?!.]*$/i.test(text) && !m.ctx_id) return reply(await whoIsOn(env, now));
+  if (/^(?:\/help|help|\?)$/i.test(text) && !m.ctx_id) return reply(HELP);
   const ph = /^phrase\s+(en|ml|mg|hi|hg|kn|kg|ta|tg)\s*:\s*([\s\S]+?)\s*=\s*([\s\S]+)$/i.exec(text);
   if (ph && !m.ctx_id) return reply(await addPhrase(env, member, ph[1].toLowerCase(), ph[2], ph[3]));
   if (/^phrases[\s?!.]*$/i.test(text) && !m.ctx_id) return reply(await listPhrases(env));
@@ -1694,6 +2875,9 @@ async function handleTeam(env: Env, m: Msg, now: number, about: About = {}) {
   if (code) {
     rest = text.slice(code[0].length).trim();
     [contact] = await sb<Contact>(env, 'GET', `contacts?code=eq.${q(code[1].toUpperCase())}`);
+    if (!contact) {
+      return reply(`Client #${code[1].toUpperCase()} was not found. Check the code and try again.`);
+    }
   } else if (m.ctx_id) {
     [o] = await sb<Msg>(env, 'GET', `messages?wamid=eq.${q(m.ctx_id)}`);
     // A save-for-next-time card (a template carries no buttons): "approve" / "reject" do what the
@@ -1709,7 +2893,47 @@ async function handleTeam(env: Env, m: Msg, now: number, about: About = {}) {
   }
   if (contact) about.wa_id = contact.wa_id;
   if (!contact && st && !code) return setStatus(env, now, member, st, reply);   // "free" as a reply to the bot's own note
-  if (!contact || !rest) return reply(HELP);
+
+  if (!contact) {
+    // 1. Explicit help requests
+    if (/^(?:\/help|help|\?)$/i.test(text)) {
+      return reply(HELP);
+    }
+
+    // 2. Conversational acknowledgments / fillers -> SILENCE (do not spam team chat)
+    if (/^(?:ok|okay|k|noted|cool|fine|thanks|thx|thank\s+you|understood|yes|no|done|👍|got\s+it)[\s.!]*$/i.test(text)) {
+      return;
+    }
+
+    // 3. Voice note without a linked contact
+    if (m.reply_id?.startsWith('media:voice') || m.reply_id?.startsWith('media:audio') || (!text && m.reply_id?.startsWith('media:'))) {
+      const mediaId = m.reply_id?.split(':')[2] || m.wamid;
+      let heard: string | null = null;
+      if (mediaId) {
+        const got = await media(env, mediaId, VOICE_MAX);
+        if (got && got !== 'big' && got !== 'retry') {
+          heard = await transcribe(env, got.bytes, got.type);
+        }
+      }
+      if (heard) {
+        text = heard;
+        await sb(env, 'PATCH', `messages?wamid=eq.${q(m.wamid)}`, { body: clip(`🎤 ${heard}`, 4000) }, 'return=minimal');
+      } else {
+        return reply('🎙️ Voice note received, but audio was unclear. Voice notes are not forwarded to clients: type your message (swipe-reply to their alert, or start with #CODE).');
+      }
+    }
+
+    // 4. The admin assistant (smart executive assistant for business queries): every staff member has it, with /test customer
+    const handled = await handleOwnerMessage(env, now, member, text, reply);
+    if (handled) return;
+
+    // 5. Fallback: the assistant is active; guide the member helpfully
+    return reply('🤖 LegitForge Admin Assistant is ready. Ask any business question, operational query, or use /team commands. To message a client, swipe-reply to their alert or prefix with "#CODE <message>".');
+  }
+
+  if (!rest) {
+    return reply(`Client #${contact.code} selected (${who(contact)}). Send "#${contact.code} <message>" to reach them, or "#${contact.code} take" to chat directly.`);
+  }
 
   if (/^unblock$/i.test(rest)) {
     const [done] = await sb<Contact>(env, 'PATCH', `contacts?wa_id=eq.${q(contact.wa_id)}&mode=eq.blocked`, { mode: 'bot' });
@@ -1880,7 +3104,7 @@ export async function relay(env: Env, now: number, c: Contact, text: string, asI
   }
   let out = text, asWritten = false;
   if (c.lang && c.lang !== 'en' && !asIs) {
-    if (redact(text) !== text) asWritten = true;
+    if (redact(text) !== text || MONEY.test(text)) asWritten = true;       // a price or number could change on the way
     else {
       const r = await chat<{ text: string }>(env, { system: translatePrompt(c.lang), user: text, schema: TEXT_SCHEMA, name: 'translate', prefer: writer(c.lang) });
       if (r?.text.trim()) out = r.text.trim(); else asWritten = true;
@@ -1898,8 +3122,8 @@ export async function relay(env: Env, now: number, c: Contact, text: string, asI
   // the first human reply is what Admin → Leads measures against the 2-hour promise
   await env.DB.prepare(`UPDATE leads SET last_contact_at = datetime('now'), first_reply_at = COALESCE(first_reply_at, datetime('now')) WHERE id = ?`).bind(c.lead_id).run()
     .catch((e) => console.error('[bot] contact time not saved', String(e)));       // the client has it: never "send it again"
-  return { ok: true, note: `Sent to #${c.code} ✅${closed ? ' (as the project_update template: their 24-hour window had closed)' : ''}${asWritten ? ' (as you wrote it: numbers and emails are never sent for translation)' : ''}`
-    + (ch === 'web' ? ' (in their website chat: they see it while it is open, or when they come back to the site)' : '') };
+  return { ok: true, note: `Sent to #${c.code} ✅${closed ? ' (as the project_update template: their 24-hour window had closed)' : ''}${asWritten ? ' (as you wrote it: prices, numbers and emails are never sent for translation)' : ''}`
+    + (ch === 'web' ? ' (in their website chat: they see it while it is open, or when they come back to the site)' : ` (handed to ${CHANNEL_LABEL[ch]}; delivery not confirmed)`) };
 }
 
 type Reply = (body: string, link?: { wa_id?: string; knowledge_id?: number; question_id?: number }) => Promise<void>;
@@ -1980,6 +3204,7 @@ async function saveEdit(env: Env, now: number, member: string, id: number, text:
  *  reply" message (once per client per run), then stuck messages, all within one call budget. */
 export async function tick(env0: Env, now: number) {
   const env = withRun(env0);
+  await resolveOwnerPhones(env);
   await beat(env, 'cron', now);
   await pingGateway(env, now);
   try { await cron(env, now); } finally { await flushOut(env, now); }
@@ -1989,7 +3214,7 @@ export async function tick(env0: Env, now: number) {
  *  which sleeps after 15 minutes without a request.) Admin → WhatsApp → Live shows the answer. */
 async function pingGateway(env: Env, now: number) {
   if (!viaGateway(env)) return;
-  const base = await gatewayBase(env);
+  const base = await gatewayBase(env, true);                 // even a stale address: a Render service asleep wakes on it
   if (!base) return;
   count(env);
   const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
@@ -2017,12 +3242,20 @@ async function cron(env: Env, now: number) {
       env.DB.prepare('DELETE FROM bot_limits WHERE at < ?').bind(now - DAY).run(),                     // the website chat's limits
     ]).catch((e) => console.error('[bot] purge failed', String(e)));
     await purgeFiles(env, now).catch((e) => console.error('[bot] file purge failed', String(e)));
+    if (env.MEDIA) {
+      try {
+        const [row] = await sb<{value:string}>(env,'GET','settings?key=eq.campaign_purge_cursor&select=value');
+        const result = await purgeExpiredCampaignMedia(env.MEDIA,now,row?.value || undefined);
+        await sb(env,'POST','settings?on_conflict=key',{key:'campaign_purge_cursor',value:result.cursor || '',updated_at:iso(now)},'resolution=merge-duplicates,return=minimal');
+      } catch { console.error('[bot] campaign media cleanup failed; cursor retained for retry'); }
+    }
     await learnFromWins(env).catch((e) => console.error('[bot] won-deal learning failed', String(e)));
   }
   const ist = new Date(now + 5.5 * HOUR);                                                  // Monday 10 a.m. India time
   if (ist.getUTCDay() === 1 && ist.getUTCHours() === 10) {
     await weeklyOnce(env, now, ist.toISOString().slice(0, 10)).catch((e) => console.error('[bot] weekly report failed', String(e)));
   }
+  await checkAndEscalateUrgentMeetings(env, now).catch((e) => console.error('[bot] urgent meeting escalation check failed', String(e)));
   const due = await sb<Question>(env, 'GET', `questions?status=eq.pending&client_told_at=is.null&created_at=lt.${iso(now - 10 * MIN)}&select=id,wa_id&order=created_at.asc&limit=10`);
   const told = new Set<string>();
   for (const question of due) {
@@ -2037,12 +3270,20 @@ async function cron(env: Env, now: number) {
     const own = !isOpenNow(new Date(now)) && s.after_hours;
     await sendText(env, c.wa_id, own ? await inTheirWords(env, c.lang, own) : t(c.lang, isOpenNow(new Date(now)) ? 'teamSoon' : 'teamLater'));
   }
-  const stale = await sb<Msg>(env, 'GET', `messages?dir=eq.in&handled_at=is.null&at=lt.${iso(now - 2 * MIN)}&order=at.asc&limit=20`);
-  for (const m of stale.filter((m) => m.team)) {
+  const staleAll = await sb<Msg>(env, 'GET', `messages?dir=eq.in&handled_at=is.null&at=lt.${iso(now - 2 * MIN)}&order=at.asc&limit=20`);
+  const stale = staleAll;
+  const staleDev = stale.filter((m) => isOwner(env, m.team || m.wa_id) && (m.body ?? '').trim().startsWith('/dev'));
+  for (const m of staleDev) {
+    if (!room(env, 15)) break;
+    await runDeveloper(env, m);
+  }
+  const staleDevIds = new Set(staleDev.map((m) => m.wamid));
+  const staleRemaining = stale.filter((m) => !staleDevIds.has(m.wamid));
+  for (const m of staleRemaining.filter((m) => m.team)) {
     if (!room(env, 20)) break;
     await runTeam(env, m);
   }
-  for (const waId of new Set(stale.filter((m) => m.wa_id && !m.team).map((m) => m.wa_id!))) {
+  for (const waId of new Set(staleRemaining.filter((m) => m.wa_id && !m.team).map((m) => m.wa_id!))) {
     if (!room(env, 24)) break;
     await runClient(env, waId).catch((e) => console.error('[bot] retry failed', String(e)));
   }
@@ -2053,6 +3294,7 @@ async function cron(env: Env, now: number) {
   // then alerts: passed on after 10 minutes, website form enquiries, the 10 a.m. summary
   if (room(env, 10)) await passOn(env, now).catch((e) => console.error('[bot] pass-on failed', String(e)));
   if (room(env, 12)) await formLeads(env, now).catch((e) => console.error('[bot] form leads failed', String(e)));
+  if (room(env, 12)) await waLeads(env, now).catch((e) => console.error('[bot] whatsapp leads failed', String(e)));
   if (isOpenNow(new Date(now))) {                                          // sales asks: working hours, after the alerts
     if (room(env, 12)) await reviews(env, now).catch((e) => console.error('[bot] review requests failed', String(e)));
     if (room(env, 12)) await revive(env, now).catch((e) => console.error('[bot] revivals failed', String(e)));
@@ -2242,10 +3484,7 @@ async function greetingOf(env: Env) {
 
 /** The studio's WhatsApp link to share (Admin → Company), else the website. */
 async function shareLink(env: Env) {
-  count(env);
-  const row = await env.DB.prepare('SELECT data FROM company WHERE id = 1').first<{ data: string }>().catch(() => null);
-  let digits = '';
-  try { digits = String((JSON.parse(row?.data ?? '{}') as { whatsapp?: string }).whatsapp ?? '').replace(/\D/g, ''); } catch { /* none */ }
+  const digits = await companyWhatsapp(env);
   return digits ? `https://wa.me/${digits}` : '';
 }
 
@@ -2309,7 +3548,34 @@ async function formLeads(env: Env, now: number) {
       'Message them yourself (the bot cannot start a chat). Admin → Leads has the details.',
     ].join('\n'), {});
     if (!sent) {                                                             // nobody got it: not "alerted", and the next run tries again
-      console.error(`[bot] form lead ${l.id} reached no team member (TEAM_WHATSAPP, template?)`);
+      console.error(`[bot] form lead ${l.id} reached no team member (no verified team member, template?)`);
+      count(env);
+      await env.DB.prepare('UPDATE leads SET wa_alerted_at = NULL WHERE id = ?').bind(l.id).run();
+    }
+  }
+}
+
+/** A finished WhatsApp brief whose alert failed (gateway down, nobody reachable) is retried here for
+ *  48 hours, not only when the client writes again: claimed like a form lead (wa_alerted_at, cleared
+ *  on failure). A chat with a turn running, a test intake and a lead already contacted are left alone. */
+async function waLeads(env: Env, now: number) {
+  count(env);
+  const { results } = await env.DB.prepare(`SELECT id, score, brief FROM leads
+    WHERE source = 'whatsapp' AND status = 'new' AND brief IS NOT NULL AND wa_alerted_at IS NULL AND last_contact_at IS NULL
+    AND (page IS NULL OR page <> '[TEST INTAKE]') AND created_at > ? ORDER BY created_at LIMIT 3`).bind(sqlTime(now - 2 * DAY)).all<{ id: string; score: string | null; brief: string }>();
+  for (const l of results) {
+    if (!room(env, 6 * (await roster(env, now)).length + 8)) return;
+    const [c] = await sb<Contact>(env, 'GET', `contacts?lead_id=eq.${q(l.id)}&select=wa_id,phone,code,service,busy_until,alerted_at,fields`);
+    if (!c || (c.fields as Record<string, unknown> | undefined)?.is_test_mode || (c.busy_until && Date.parse(c.busy_until) > now)) continue;   // erased, a test, or a turn is running (it alerts itself)
+    count(env);
+    const mine = await env.DB.prepare(`UPDATE leads SET wa_alerted_at = datetime('now') WHERE id = ? AND wa_alerted_at IS NULL`).bind(l.id).run();
+    if (!mine.meta.changes || c.alerted_at) continue;                        // another run has it, or the team was told and only the time was lost
+    const sent = await alertTurns(env, now, { wa_id: c.wa_id, service: c.service }, [
+      `#${c.code} ${l.score === 'hot' ? '🔥 ' : ''}${ALERT_HEAD.complete}`, reachLine(c), '', clip(l.brief, 1500), '',
+      `Full Record: https://${host(env)}/admin/leads`, 'Reply to this message to write to the client.',
+    ].join('\n'), { wa_id: c.wa_id }, undefined, l.score === 'hot');
+    if (!sent) {                                                             // nobody got it: the next run tries again
+      console.error(`[bot] lead #${c.code} reached no team member (no verified team member, template?); the cron retries`);
       count(env);
       await env.DB.prepare('UPDATE leads SET wa_alerted_at = NULL WHERE id = ?').bind(l.id).run();
     }

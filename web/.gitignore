@@ -49,3 +49,12 @@ next-env.d.ts
 /.release/
 .dev.vars*
 !.dev.vars.example
+.wrangler-dry-run*/
+bot/.wrangler-dry-run*/
+
+# Local backups, audit logs, and scratch
+*.sql
+!migrations/*.sql
+*.sql.gz
+audit-evidence/
+scratch/

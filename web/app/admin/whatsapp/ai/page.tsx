@@ -12,6 +12,15 @@ export default async function AdminAiKeysPage() {
   const db = await adminDb();
   const keys = await listAiKeys(db);
 
+  const totalKeys = keys.length;
+  const activeHealthy = keys.filter((k) => k.is_active === 1 && k.status === 'healthy').length;
+  const inCooldown = keys.filter((k) => k.cooldown_until && new Date(k.cooldown_until).getTime() > Date.now()).length;
+  const invalidKeys = keys.filter((k) => k.status === 'invalid' || k.status === 'error').length;
+
+  const todayKey = `ai:${new Date().toISOString().slice(0, 10)}`;
+  const todayRow = await db.prepare('SELECT n FROM bot_limits WHERE key = ?').bind(todayKey).first<{ n: number }>().catch(() => null);
+  const todayUsage = todayRow?.n ?? 0;
+
   return (
     <>
       <h1 className="type-h2">AI & API Keys Vault</h1>
@@ -20,6 +29,25 @@ export default async function AdminAiKeysPage() {
         Keys are stored with AES-256-GCM authenticated encryption. The WhatsApp bot automatically rotates across healthy
         keys and fails over instantly if a key hits rate limits (429).
       </p>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', margin: '1.5rem 0' }}>
+        <div style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--card)' }}>
+          <div style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>Healthy Active Keys</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 700, color: '#10b981' }}>{activeHealthy} <span style={{ fontSize: '0.875rem', fontWeight: 400, color: 'var(--muted)' }}>/ {totalKeys}</span></div>
+        </div>
+        <div style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--card)' }}>
+          <div style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>Rate Limited (Cooldown)</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 700, color: inCooldown > 0 ? '#f59e0b' : 'var(--foreground)' }}>{inCooldown}</div>
+        </div>
+        <div style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--card)' }}>
+          <div style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>Today's Invocations (D1)</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--foreground)' }}>{todayUsage}</div>
+        </div>
+        <div style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--card)' }}>
+          <div style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>Invalid / Errors</div>
+          <div style={{ fontSize: '1.5rem', fontWeight: 700, color: invalidKeys > 0 ? '#ef4444' : 'var(--foreground)' }}>{invalidKeys}</div>
+        </div>
+      </div>
 
       <section className="admin-section" aria-labelledby="keys-list-h">
         <h2 id="keys-list-h" className="type-h3">

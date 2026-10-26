@@ -36,7 +36,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DOQueueHandler"] }],
   "triggers": { "crons": ["*/5 * * * *", "0 3 * * *"] }, // retry queued alerts; daily cleanup (worker.ts)
   "vars": {
-    "SITE_URL": "https://legitforge.example"   // set per deploy by scripts/cf-setup.mjs (repo variable SITE_URL, else workers.dev)
+    "SITE_URL": "https://legitforge.pages.dev"
   },
   "observability": { "enabled": true }
 }

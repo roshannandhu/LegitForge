@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import worker, { BotAdmin, clock, leadScore, pageFrom, tick, type Env } from '../bot/worker';
-import { DETAILS, LANGS, TEXT, fill } from '../bot/text';
+import { DETAILS, LANGS, TEXT, fill, personReply } from '../bot/text';
 import { parts } from '../bot/channels';
 import { forgetGateway } from '../bot/io';
 import { fakeEmbedding, fakeSupabase, installFakes, type Responder, type Sent } from './bot-fakes';
+import { seedStaff } from './staff-fixtures';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>;
@@ -33,9 +34,12 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
   t.after(async () => { fx.restore(); await mf.dispose(); });
   const env: Env = {
     DB: db, WA_ACCESS_TOKEN: 'token', WA_APP_SECRET: SECRET, WA_VERIFY_TOKEN: 'verify-me', WA_PHONE_NUMBER_ID: 'PNID',
-    TEAM_WHATSAPP: TEAM.join(','), SUPABASE_URL: 'https://sb.test', SUPABASE_SECRET_KEY: 'sb-key', GROQ_API_KEY: 'groq-key',
+    TEAM_WHATSAPP: '', OWNER_WHATSAPP: '', SUPABASE_URL: 'https://sb.test', SUPABASE_SECRET_KEY: 'sb-key', GROQ_API_KEY: 'groq-key',
     GEMINI_API_KEY: 'gemini-key', SITE_URL: 'https://legitforge.pages.dev', TRAINING_DAYS: '0', MEDIA: bucket,
   };
+  // the team is Admin → Team (D1): active, verified members; none reachable = none active
+  await seedStaff(db, TEAM.map((phone, i) => ({ phone, name: `Member ${i + 1}` })));
+  const teamOn = (on: boolean) => db.exec(`UPDATE team_members SET is_active = ${on ? 1 : 0}`);
 
   let n = 0;
   const reset = async () => {
@@ -51,6 +55,15 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
     await db.exec('DELETE FROM company');
     await db.exec('DELETE FROM bot_settings');
     await db.exec('DELETE FROM bot_replies');
+    // Keep each scenario isolated now that customer intake also writes the Business OS D1 tables.
+    await db.exec('DELETE FROM audit_events');
+    await db.exec('DELETE FROM quotations');
+    await db.exec('DELETE FROM meeting_reservations');
+    await db.exec('DELETE FROM project_requirements');
+    await db.exec('DELETE FROM customer_projects');
+    await db.exec('DELETE FROM customers');
+    await db.exec('DELETE FROM contact_consent');
+    await db.exec('DELETE FROM erased_quote_totals');
     sb.state.down = false;
     now = OPEN;
     await db.exec('DELETE FROM leads');
@@ -483,7 +496,11 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
     };
     await toName(CLIENT, 'ml');
     await post([text(CLIENT, 'What does a website cost?')]);
-    assert.ok(last(CLIENT).body.startsWith(TEXT.ml.checking), 'the price answer was not sent');
+    // V2 reads a price question itself (no AI answer is asked for): the team gets it, the client gets the written-quote answer and a call offer, in Malayalam
+    assert.equal(last(CLIENT).body, TEXT.ml.price, 'the price goes to the team; the client is told so in Malayalam');
+    assert.ok(last(CLIENT).ids.includes('call:y'), 'with a call offer');
+    assert.ok(!to(CLIENT).some((s) => /₹|15,000/.test(s.body)), 'the price answer was not sent');
+    assert.equal(sb.tables.questions.at(-1)!.kind, 'price', 'the team has the question');
     await post([text(TEAM[0], `#${contact().code} Call us on 9876543210 any time.`)]);
     assert.equal(last(CLIENT).body, 'Call us on 9876543210 any time.');
     assert.match(teamGot(TEAM[0], 'Sent to')!.body, /as you wrote it/);
@@ -704,7 +721,9 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
     assert.equal(last(CLIENT).type, 'list', 'a new enquiry starts at the menu');
     assert.notEqual(contact().lead_id, first);
     assert.deepEqual(contact().fields.prev_leads, [first], 'the earlier lead is remembered, so DELETE MY DATA reaches it');
-    assert.deepEqual(Object.keys(contact().fields).filter((k) => k !== 'opts').sort(), ['prev_leads', 'since'], 'nothing else of the old brief (opts: the menu just sent)');
+    // opts, outbox and recent_turns are the menu just sent; the name is the one they gave, kept for the new enquiry (V2 startNewEnquiry)
+    assert.deepEqual(Object.keys(contact().fields).filter((k) => k !== 'opts' && k !== 'outbox' && k !== 'recent_turns').sort(), ['name', 'prev_leads', 'since'], 'nothing else of the old brief');
+    assert.equal(contact().fields.name, 'Ravi', 'their own name, not the WhatsApp profile name');
   });
   /* ---- phase 2: self-learning ---- */
 
@@ -1016,12 +1035,12 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
     await reset();
     fx.state.ai = (task) => (task === 'extract' ? { ...blank, kind: 'answer', mood: 'upset' } : 500);
     await toName();
-    env.TEAM_WHATSAPP = '';
+    await teamOn(false);
     try {
       await post([text(CLIENT, 'This is taking forever!')]);
       assert.equal(contact().mode, 'bot');
       assert.notEqual(last(CLIENT).body, TEXT.en.person);
-    } finally { env.TEAM_WHATSAPP = TEAM.join(','); }
+    } finally { await teamOn(true); }
   });
   /* ---- phase 3: the full requirement ---- */
 
@@ -1484,11 +1503,11 @@ test('WhatsApp bot (fake Meta, Supabase, Groq and Gemini; real Miniflare D1)', a
     const at = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
     await db.prepare(`INSERT INTO leads (id, source, name, phone, service, message, status, created_at) VALUES ('form-2', 'form', 'Old', '+919800000001', 'SEO', 'x', 'contacted', ?)`).bind(at).run();
     await db.prepare(`INSERT INTO leads (id, source, name, phone, service, message, created_at) VALUES ('form-3', 'form', 'Meera', '+919800000002', 'SEO', 'Rank my clinic', ?)`).bind(at).run();
-    env.TEAM_WHATSAPP = '';
+    await teamOn(false);
     try {
       await tick(env, now);
       assert.equal((await db.prepare(`SELECT wa_alerted_at FROM leads WHERE id = 'form-3'`).first<Row>())!.wa_alerted_at, null, 'nobody reached: not marked');
-    } finally { env.TEAM_WHATSAPP = TEAM.join(','); }
+    } finally { await teamOn(true); }
     await teamHi();
     await tick(env, now + 2 * MIN);
     assert.ok(teamGot(TEAM[0], 'Name: Meera'), 'the next run tries again');
@@ -2233,7 +2252,13 @@ ${TEXT.en.contact}`, 'asked once more, with Skip');
     assert.equal(last(CLIENT).body, TEXT.en.business);
     await post([text(CLIENT, 'can I talk to a person?')]);
     assert.ok(teamGot(TEAM[0], `#${contact().code}`), 'the team is told');
-    assert.equal(last(CLIENT).body, TEXT.en.person);
+    assert.equal(last(CLIENT).body, personReply('en', true), 'said only because the alert really reached the team');
+    for (const l of LANGS) {                                                // every style has its own words, for both outcomes
+      for (const reached of [true, false]) {
+        assert.ok(personReply(l.key, reached).length > 20, `${l.key} ${reached}`);
+        if (l.key !== 'en') assert.notEqual(personReply(l.key, reached), personReply('en', reached), `${l.key} is not the English text`);
+      }
+    }
     await post([text(CLIENT, 'cancel')]);
     assert.equal(last(CLIENT).body, TEXT.en.cancelled);
     assert.equal(contact().step, 'start');
@@ -2263,12 +2288,19 @@ ${TEXT.en.contact}`, 'asked once more, with Skip');
     assert.match(last(TEAM[0]).body, /never holds a price/);
     await post([text(TEAM[0], 'phrases')]);
     assert.match(last(TEAM[0]).body, /mg: ethra aakum = how much will it cost/);
+    await post([text(TEAM[0], 'phrase mg: oru idea parayamo = can you give me an idea of the price')]);   // one the built-in price reading does not know
+    assert.match(last(TEAM[0]).body, /Saved ✅ "oru idea parayamo"/);
     fx.state.ai = (task) => (task === 'extract' ? question('How much does a website cost?') : 500);
     await toName(CLIENT, 'mg');
     fx.aiBodies.length = 0;
+    // V2 reads "ethra aakum" as a price itself: the team and a call offer, no AI call, so the glossary has nothing to explain
     await post([text(CLIENT, 'Website-nu ethra aakum?')]);
+    assert.ok(!fx.aiBodies.some((b) => b.includes('"messages"')), 'a price phrase the bot reads itself needs no AI');
+    assert.ok(last(CLIENT).ids.includes('call:y'));
+    fx.aiBodies.length = 0;
+    await post([text(CLIENT, 'Website-nu oru idea parayamo')]);
     const sentToAi = fx.aiBodies.filter((b) => b.includes('"messages"')).join('\n');
-    assert.match(sentToAi, /ethra aakum\\" \(Malayalam \(Manglish\)\): how much will it cost/);
+    assert.match(sentToAi, /oru idea parayamo\\" \(Malayalam \(Manglish\)\): can you give me an idea of the price/);
     fx.aiBodies.length = 0;
     await post([text(CLIENT, 'Ravi')]);
     assert.ok(!fx.aiBodies.some((b) => b.includes('Phrases our team has confirmed')), 'only when the message holds one');

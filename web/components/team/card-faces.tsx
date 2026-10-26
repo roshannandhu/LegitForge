@@ -25,7 +25,7 @@ export function CardBack({ p }: { p: CardPerson }) {
     <div className="id-face-inner id-back-inner">
       <p className="id-back-h">Skills</p>
       <ul className="id-skills">{p.skills.map((s) => <li key={s}>{s}</li>)}</ul>
-      <p className="id-stat"><span>Projects shipped</span><strong className="num">{p.shipped}</strong></p>
+      {p.shipped && <p className="id-stat"><span>Projects shipped</span><strong className="num">{p.shipped}</strong></p>}
       <p className="id-stat"><span>Favourite build</span><strong>{p.favorite}</strong></p>
     </div>
   );

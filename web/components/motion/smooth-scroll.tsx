@@ -26,7 +26,8 @@ export function SmoothScroll() {
     if (!motionOn || isTouch()) return;
     let alive = true;
     let stop: (() => void) | undefined;
-    Promise.all([loadGsap(), import('lenis')]).then(([{ gsap, ScrollTrigger }, { default: Lenis }]) => {
+    // like loadGsap, left out of the server bundle (lib/gsap.ts)
+    Promise.all([loadGsap(), !process.env.NEXT_RUNTIME ? import('lenis') : Promise.reject(new Error('Lenis is browser-only'))]).then(([{ gsap, ScrollTrigger }, { default: Lenis }]) => {
       if (!alive) return;
       const lenis = new Lenis({ autoRaf: false, lerp: 0.1, anchors: true });
       // the same scroll event feeds ScrollTrigger and scroll energy (§23.3)

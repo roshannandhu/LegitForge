@@ -263,8 +263,8 @@ function drawBack(ctx: CanvasRenderingContext2D, r: typeof BACK, p: CardPerson, 
     ctx.fillText(value, x0 + inner, y);
     ctx.textAlign = 'left';
   };
-  stat('Projects shipped', p.shipped, cy + 260);
-  stat('Favourite build', p.favorite, cy + 400);
+  if (p.shipped) stat('Projects shipped', p.shipped, cy + 260);
+  stat('Favourite build', p.favorite, p.shipped ? cy + 400 : cy + 260);
 
   mark(ctx, x0, r.h - pad - 90, 64);
   ctx.fillStyle = t.muted;

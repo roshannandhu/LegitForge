@@ -5,7 +5,8 @@
  *  saved replies are D1. */
 
 import { revalidatePath } from 'next/cache';
-import { isOwner, requireAdmin } from '@/lib/admin/auth';
+import { requireAdmin } from '@/lib/admin/auth';
+import { auditAdmin } from '@/lib/admin/audit';
 import { BOT_LANGS, bot, deletePhrase, deleteReply, savePhrase, saveBotSettings, saveReply } from '@/lib/admin/bot';
 import { MONEY } from '@/lib/wa-services';
 import type { FormState } from '../actions';
@@ -109,20 +110,30 @@ export async function deletePhraseAction(id: number) {
   revalidatePath('/admin/whatsapp/settings');
 }
 
-/** Link the bot's WhatsApp number with a code, or unlink it: owners only (it decides which number answers clients). */
+/** Link the bot's WhatsApp number with a code, or unlink it (it decides which number answers clients): any admin, audited. */
 export async function pairWhatsAppAction(_: FormState, f: FormData): Promise<FormState> {
   const who = await requireAdmin();
-  if (!(await isOwner(who))) return { error: 'Only the owners can link the bot’s number.' };
   const r = await (await bot())?.whatsappAdmin('pair', str(f, 'phone', 20)).catch(() => null);
   if (!r || 'error' in r) return { error: r && 'error' in r ? r.error : NO_BOT };
+  await auditAdmin(who, 'whatsapp_pair_requested', 'bot number');
   return { ok: `Your code: ${r.code}. On the bot’s phone: WhatsApp → Linked devices → Link a device → Link with phone number instead, and type it.` };
 }
 
 export async function logoutWhatsAppAction(_: FormState): Promise<FormState> {
   const who = await requireAdmin();
-  if (!(await isOwner(who))) return { error: 'Only the owners can unlink the bot’s number.' };
   const r = await (await bot())?.whatsappAdmin('logout').catch(() => null);
   if (!r || 'error' in r) return { error: r && 'error' in r ? r.error : NO_BOT };
+  await auditAdmin(who, 'whatsapp_logout', 'bot number');
   revalidatePath('/admin/whatsapp/connection');
   return { ok: 'Unlinked. A new QR appears here in a few seconds.' };
+}
+
+/** Toggle Developer Mode (60m session or kill switch): any admin, audited. */
+export async function toggleDeveloperModeAction(action: 'on' | 'off'): Promise<void> {
+  const who = await requireAdmin();
+  const b = await bot();
+  if (!b) return;
+  await b.setDeveloperMode(action, who).catch(() => null);
+  await auditAdmin(who, 'dev_mode_toggled', 'developer bridge', { action });
+  revalidatePath('/admin/whatsapp');
 }

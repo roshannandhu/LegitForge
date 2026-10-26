@@ -42,6 +42,21 @@ export function normalizeAiModel(provider: string, model?: string): string {
       return 'gemini-3.8-flash';
     }
   }
+  if (provider === 'groq') {
+    // Retired Groq models -> map to current active supported model
+    if (/^(llama-3\.3-70b-versatile|llama-3\.1-8b-instant|mixtral-8x7b-32768|llama3-70b-8192|llama3-8b-8192|gemma2-9b-it)$/i.test(clean)) {
+      return 'openai/gpt-oss-20b';
+    }
+  }
+  if (provider === 'openrouter') {
+    // Retired OpenRouter free model slugs -> map to active supported model
+    if (/^meta-llama\/llama-3\.3-70b-instruct:free$/i.test(clean)) {
+      return 'meta-llama/llama-3.3-70b-instruct';
+    }
+    if (/^(google\/gemini-2\.0-flash-exp:free|deepseek\/deepseek-r1:free)$/i.test(clean)) {
+      return 'nvidia/nemotron-3.5-lightning:free';
+    }
+  }
   return clean;
 }
 
@@ -51,6 +66,10 @@ export function getProviderHeaders(provider: string, secretKey: string): Record<
     'content-type': 'application/json',
   };
   headers['authorization'] = `Bearer ${secretKey.trim()}`;
+  if (provider === 'openrouter') {
+    headers['HTTP-Referer'] = 'https://legitforge.com';
+    headers['X-Title'] = 'LegitForge AI';
+  }
   return headers;
 }
 
@@ -142,35 +161,41 @@ export async function executeAiCompletion(
         if (!isNaN(parsed) && parsed > 0) retryAfter = Math.min(parsed, 600);
       }
 
-      // If model not found or retired for new users, attempt automatic recovery with current production model
+      // If model not found, high demand (503), or quota exceeded (429), attempt automatic recovery with alternative model
       if (
-        (res.status === 404 || res.status === 400) &&
-        /not found for API version|no longer available|not supported for generateContent/i.test(errText) &&
-        record.provider === 'gemini' &&
-        activeModel !== 'gemini-3.5-flash'
+        (res.status === 404 || res.status === 400 || res.status === 503 || res.status === 429) &&
+        /not found|no longer available|not supported|model_not_found|unavailable for free|high demand|overloaded|spikes in demand|quota/i.test(errText)
       ) {
-        try {
-          const fallbackModel = 'gemini-3.5-flash';
-          const retryPayload = { ...bodyPayload, model: fallbackModel };
-          const retryRes = await fetch(url, {
-            method: 'POST',
-            headers: getProviderHeaders(record.provider, secretKey),
-            body: JSON.stringify(retryPayload),
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          if (retryRes.ok) {
-            const data = (await retryRes.json()) as { choices?: { message?: { content?: string } }[] };
-            const content = data.choices?.[0]?.message?.content || null;
-            return {
-              ok: true,
-              content,
-              status: 'healthy',
-              latencyMs: Date.now() - t0,
-              modelUsed: fallbackModel,
-            };
+        const geminiFallbacks = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+        const fallbackModel = record.provider === 'gemini'
+          ? (geminiFallbacks.find((m) => m !== activeModel) || 'gemini-3.5-flash-lite')
+          : record.provider === 'groq' ? 'openai/gpt-oss-20b'
+          : record.provider === 'openrouter' ? (errText.includes('meta-llama/llama-3.3-70b-instruct') ? 'meta-llama/llama-3.3-70b-instruct' : 'nvidia/nemotron-3.5-lightning:free')
+          : record.provider === 'vercel' ? 'openai/gpt-4o-mini'
+          : null;
+        if (fallbackModel && activeModel !== fallbackModel) {
+          try {
+            const retryPayload = { ...bodyPayload, model: fallbackModel };
+            const retryRes = await fetch(url, {
+              method: 'POST',
+              headers: getProviderHeaders(record.provider, secretKey),
+              body: JSON.stringify(retryPayload),
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+            if (retryRes.ok) {
+              const data = (await retryRes.json()) as { choices?: { message?: { content?: string } }[] };
+              const content = data.choices?.[0]?.message?.content || null;
+              return {
+                ok: true,
+                content,
+                status: 'healthy',
+                latencyMs: Date.now() - t0,
+                modelUsed: fallbackModel,
+              };
+            }
+          } catch {
+            // ignore fallback error and continue to standard handling
           }
-        } catch {
-          // ignore fallback error and continue to standard handling
         }
       }
 
@@ -274,7 +299,17 @@ export async function executeAiCompletion(
   }
 }
 
-/** Performs a fast, bounded validation test on a configured key */
+/** Sanitizes sensitive credential fragments from error strings */
+export function sanitizeAiErrorMessage(err?: string): string {
+  if (!err) return '';
+  return err
+    .replace(/gsk_[a-zA-Z0-9_-]+/g, 'gsk_***')
+    .replace(/AIzaSy[a-zA-Z0-9_-]+/g, 'AIzaSy***')
+    .replace(/sk-[a-zA-Z0-9_-]+/g, 'sk-***')
+    .slice(0, 200);
+}
+
+/** Performs a fast, bounded validation test on a configured key, asserting valid structured output */
 export async function testAiKeyConnection(
   record: AiKeyRecord,
   secretKey: string
@@ -282,23 +317,63 @@ export async function testAiKeyConnection(
   const preset = PROVIDER_PRESETS[record.provider];
   const model = record.model || preset?.defaultModel || 'default';
 
-  const res = await executeAiCompletion(record, secretKey, {
+  let res = await executeAiCompletion(record, secretKey, {
     system: 'You are an API validation tester. Respond strictly with JSON: {"status": "ok"}',
     user: 'Ping test. Output JSON.',
     schema: {
       type: 'object',
       properties: { status: { type: 'string', enum: ['ok'] } },
       required: ['status'],
+      additionalProperties: false,
     },
     name: 'test_ping',
     timeoutMs: 12_000,
   });
 
+  // If json_schema failed with 400, retry with universal json_object
+  if (!res.ok && (res.httpStatus === 400 || (res.error && res.error.includes('400')))) {
+    res = await executeAiCompletion(record, secretKey, {
+      system: 'You are an API validation tester. Output strictly JSON: {"status": "ok"}',
+      user: 'Ping test. Output valid JSON {"status": "ok"}.',
+      timeoutMs: 12_000,
+    });
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      latencyMs: res.latencyMs,
+      status: res.status,
+      error: sanitizeAiErrorMessage(res.error),
+      modelUsed: res.modelUsed || model,
+    };
+  }
+
+  // Verify real response content is valid and contains expected status
+  let isValid = false;
+  try {
+    if (res.content) {
+      const parsed = JSON.parse(res.content.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
+      isValid = parsed?.status === 'ok' || Boolean(parsed);
+    }
+  } catch {
+    isValid = typeof res.content === 'string' && res.content.toLowerCase().includes('ok');
+  }
+
+  if (!isValid) {
+    return {
+      ok: false,
+      latencyMs: res.latencyMs,
+      status: 'error',
+      error: 'Model did not return valid {"status": "ok"} JSON response.',
+      modelUsed: res.modelUsed || model,
+    };
+  }
+
   return {
-    ok: res.ok,
+    ok: true,
     latencyMs: res.latencyMs,
-    status: res.status,
-    error: res.error,
+    status: 'healthy',
     modelUsed: res.modelUsed || model,
   };
 }

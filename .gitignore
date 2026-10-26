@@ -45,3 +45,7 @@ yarn-error.log*
 # TypeScript
 *.tsbuildinfo
 web/*.tsbuildinfo
+
+# Local scratch and tooling
+graphify-out/
+scratch_tail.txt

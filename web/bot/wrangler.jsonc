@@ -2,7 +2,7 @@
  *    npx wrangler deploy -c bot/wrangler.jsonc
  *  It shares the website's D1 database (leads) but never applies migrations (no migrations_dir).
  *  Secrets (wrangler secret put <NAME> -c bot/wrangler.jsonc): WA_ACCESS_TOKEN, WA_APP_SECRET,
- *  WA_VERIFY_TOKEN, TEAM_WHATSAPP, SUPABASE_SECRET_KEY, GROQ_API_KEY, GEMINI_API_KEY; optional:
+ *  WA_VERIFY_TOKEN, SUPABASE_SECRET_KEY, GROQ_API_KEY, GEMINI_API_KEY; optional:
  *  GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN (calls on the Google Calendar),
  *  RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET (payment links).
  *  Meta webhook: https://legitforge-bot.<account subdomain>.workers.dev/webhook
@@ -25,7 +25,7 @@
   ],
   "triggers": { "crons": ["*/2 * * * *"] },     // 10-minute "team will reply" message, stuck turns, daily purge
   "vars": {
-    "SITE_URL": "https://legitforge.example",   // set per deploy by scripts/cf-setup.mjs (the privacy link in the menu)
+    "SITE_URL": "https://legitforge.pages.dev",
     "WA_PHONE_NUMBER_ID": "baileys",            // WhatsApp Web; for the Cloud API: Meta's test number 1407419142444585, then the new SIM's id
     "GRAPH_VERSION": "v25.0",
     "SUPABASE_URL": "https://htnkzplobqoghnuvmyup.supabase.co",
