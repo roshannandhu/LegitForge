@@ -65,6 +65,8 @@ export function AgreementDoc({ a, company }: { a: AgreementRow; company?: Issuer
       <section className="agreement-signs">
         <div>
           <h2>For {issuer.legalName}</h2>
+          {/* eslint-disable-next-line @next/next/no-img-element -- a checked data URL kept with the agreement (validImage) */}
+          {a.issuer_seal && <img className="agreement-sig-img" src={a.issuer_seal} alt={`Seal or signature of ${issuer.legalName}`} />}
           {/* a person is named only when the admin chose to; otherwise the company signs under its own name */}
           <p className="agreement-typed">{a.issuer_name && a.issuer_name !== issuer.legalName ? a.issuer_name : issuer.legalName}</p>
           {a.issuer_title && <p>{a.issuer_title}</p>}
@@ -74,7 +76,10 @@ export function AgreementDoc({ a, company }: { a: AgreementRow; company?: Issuer
           <h2>For {a.client_name}</h2>
           {signed ? (
             <>
-              <svg className="agreement-sig" viewBox="0 0 600 200" role="img" aria-label={`Signature of ${a.signer_name}`}><path d={a.signature_path ?? ''} /></svg>
+              {a.signature_image
+                // eslint-disable-next-line @next/next/no-img-element -- the signer's photo, a checked data URL (validImage)
+                ? <img className="agreement-sig-img" src={a.signature_image} alt={`Signature of ${a.signer_name}`} />
+                : <svg className="agreement-sig" viewBox="0 0 600 200" role="img" aria-label={`Signature of ${a.signer_name}`}><path d={a.signature_path ?? ''} /></svg>}
               <p className="agreement-typed">{a.signer_name}</p>
               <p>{[a.signer_title, a.signer_phone && `Phone ${a.signer_phone}`].filter(Boolean).join(' · ')}</p>
               {a.signer_google_email && <p>Google account {a.signer_google_email}</p>}
@@ -92,8 +97,10 @@ export function AgreementDoc({ a, company }: { a: AgreementRow; company?: Issuer
             <dt>Phone</dt><dd>{a.signer_phone}</dd>
             {a.signer_google_email && <><dt>Google account</dt><dd>{a.signer_google_name ? `${a.signer_google_name}, ` : ''}{a.signer_google_email} (signed in with Google; the email is verified by Google)</dd></>}
             {a.signer_choice && <><dt>Option marked</dt><dd>{a.signer_choice}</dd></>}
+            <dt>Signature</dt><dd>{a.signature_image ? 'A photo added by the signer' : 'Drawn on the screen by the signer'}</dd>
             <dt>Date and time</dt><dd>{istTime(a.signed_at!)}</dd>
             <dt>IP address</dt><dd>{a.signer_ip ?? 'Not recorded'}</dd>
+            {a.signer_place && <><dt>Place (from the IP address)</dt><dd>{a.signer_place}</dd></>}
             <dt>Device</dt><dd>{a.signer_ua ?? 'Not recorded'}</dd>
             <dt>Document fingerprint (SHA-256)</dt><dd>{a.body_sha256}</dd>
             <dt>Agreement ID</dt><dd>{a.id}</dd>

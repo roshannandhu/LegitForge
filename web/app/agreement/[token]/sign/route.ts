@@ -2,6 +2,7 @@
  *  When the agreement asks for Google sign-in, the form carries Google's ID token: checked here exactly as the admin's
  *  sign-in is (Google's keys, our client ID, a verified email), with the agreement's own nonce. */
 
+import { getCloudflareContext } from '@opennextjs/cloudflare';
 import { verifyGoogleIdToken } from '@/lib/admin/auth';
 import { handleSign, type VerifyGoogle } from '@/lib/agreements';
 import { getEnv } from '@/lib/cf';
@@ -21,6 +22,14 @@ const verifyGoogle: VerifyGoogle = async (credential, nonce) => {
   return { ...who, name };
 };
 
+/** Where Cloudflare places the signer's IP address ("Kozhikode, Kerala, IN"): kept with the signature. Null off Cloudflare. */
+async function place(): Promise<string | null> {
+  try {
+    const cf = (await getCloudflareContext({ async: true })).cf;
+    return [cf?.city, cf?.region, cf?.country].filter((p) => typeof p === 'string' && p).join(', ') || null;
+  } catch { return null; }
+}
+
 export async function POST(req: Request, { params }: { params: Promise<{ token: string }> }) {
-  return handleSign(req, (await getEnv())?.DB, (await params).token, { verifyGoogle });
+  return handleSign(req, (await getEnv())?.DB, (await params).token, { verifyGoogle, place: await place() });
 }

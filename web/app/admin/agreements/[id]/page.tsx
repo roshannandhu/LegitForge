@@ -1,13 +1,13 @@
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { AgreementDoc } from '@/components/agreement/agreement-doc';
-import { PdfDownload } from '@/components/agreement/sign-form';
+import { PdfDownload, PhotoInput } from '@/components/agreement/sign-form';
 import { requireAdmin } from '@/lib/admin/auth';
 import { adminDb } from '@/lib/admin/db';
 import { getAgreement, istTime, type AgreementRow } from '@/lib/agreements';
 import { getCompany } from '@/lib/company';
 import { SITE } from '@/lib/site';
-import { deleteAgreementAction, saveAgreementAction, sendAgreementAction, unvoidAgreementAction, voidAgreementAction } from '../actions';
+import { deleteAgreementAction, saveAgreementAction, savePaymentAction, sendAgreementAction, unvoidAgreementAction, voidAgreementAction } from '../actions';
 import { CopyLink } from '../../projects/github-add';
 import { ActionButton, ActionForm, ConfirmSubmit, Refresh, Submit } from '../../ui';
 
@@ -23,6 +23,11 @@ function Fields({ a }: { a: AgreementRow }) {
         <label className="field"><span>Person who signs for Legit Forge <small>(optional: leave empty and the document names only the company)</small></span><input name="issuer_name" defaultValue={a.issuer_name ?? ''} maxLength={120} /></label>
         <label className="field"><span>Their title <small>(optional)</small></span><input name="issuer_title" defaultValue={a.issuer_title ?? ''} maxLength={120} /></label>
       </div>
+      <fieldset className="admin-fieldset">
+        <legend>Legit Forge’s seal or signature (optional)</legend>
+        <p className="muted">A photo of the company seal or a signature on white paper. It is printed on our side of the document and frozen with the text when you send.</p>
+        <PhotoInput name="issuer_seal" initial={a.issuer_seal ?? ''} label="Choose a picture (JPEG or PNG)" />
+      </fieldset>
       <label className="field"><span>The agreement, in English <small>(a line starting with ## is a heading; replace every [bracketed] part)</small></span>
         <textarea name="body" defaultValue={a.body} required maxLength={40_000} /></label>
       <label className="field"><span>The same in Malayalam <small>(optional; shown under the English text, in the same document)</small></span>
@@ -103,7 +108,9 @@ export default async function AdminAgreement({ params }: { params: Promise<{ id:
             <li><span>Name typed</span><span>{a.signer_name}{a.signer_title ? `, ${a.signer_title}` : ''}</span></li>
             <li><span>Phone typed</span><span>{a.signer_phone}</span></li>
             <li><span>Google account (verified by Google)</span><span>{a.signer_google_email ? `${a.signer_google_name ? `${a.signer_google_name}, ` : ''}${a.signer_google_email}` : 'Not asked for'}</span></li>
+            <li><span>Signature</span><span>{a.signature_image ? 'A photo they added' : 'Drawn on the screen'}</span></li>
             <li><span>IP address</span><span>{a.signer_ip ?? 'Not recorded'}</span></li>
+            <li><span>Place (from the IP address)</span><span>{a.signer_place ?? 'Not recorded'}</span></li>
             <li><span>Device</span><span>{a.signer_ua ?? 'Not recorded'}</span></li>
           </ul>
           <PdfDownload token={a.token!} />
@@ -120,6 +127,20 @@ export default async function AdminAgreement({ params }: { params: Promise<{ id:
             <form action={unvoidAgreementAction.bind(null, a.id)}><Submit className="btn btn-primary" pending="…">Unvoid: make the link work again</Submit></form>
             <form action={deleteAgreementAction.bind(null, a.id)}><ConfirmSubmit message="Delete this void agreement? This can't be undone.">Delete</ConfirmSubmit></form>
           </div>
+        </section>
+      )}
+
+      {a.status !== 'void' && (
+        <section className="admin-section" aria-labelledby="ag-pay">
+          <h2 id="ag-pay" className="type-h3">Payment request (optional)</h2>
+          <p className="admin-lead">Once the client has signed, their page shows “Amount to pay” with your UPI ID and a button that opens their UPI app with the amount filled in. It is not part of the agreement or its PDF, so you can set or change it at any time, also after signing. Empty both boxes once they have paid.{a.pay_amount && a.pay_upi ? ` Now asking for ₹${a.pay_amount.toLocaleString('en-IN')} to ${a.pay_upi}.` : ''}</p>
+          <ActionForm action={savePaymentAction.bind(null, a.id)} className="admin-form">
+            <div className="admin-grid">
+              <label className="field"><span>Amount to pay <small>(whole rupees)</small></span><input name="pay_amount" defaultValue={a.pay_amount ?? ''} inputMode="numeric" maxLength={10} placeholder="22500" /></label>
+              <label className="field"><span>Your UPI ID</span><input name="pay_upi" defaultValue={a.pay_upi ?? ''} maxLength={320} placeholder="name@bank" autoCapitalize="none" spellCheck={false} /></label>
+            </div>
+            <div><Submit>Save payment request</Submit></div>
+          </ActionForm>
         </section>
       )}
 

@@ -99,7 +99,11 @@ even when n8n is missing or fails.
   cached (also excluded in `cf-pages/_worker.js`), never indexed, sends no referrer, and has no site
   chrome, chat or analytics (`components/layout/public-only.tsx` `bare`). By default the signer first
   signs in with Google (optionally only one allowed account); the server verifies the ID token and
-  keeps the verified name and email with the signature. **Where it runs today:** on its own Worker
+  keeps the verified name and email with the signature. Since migration 0030 the signer may add a
+  photo of a signature or seal instead of drawing, we may print our own seal (both small JPEG data
+  URLs kept in the row and checked on the server), the record keeps the city of the signer's IP
+  address, and an admin can put a payment request (amount + UPI ID) on the signed copy's page: it
+  is not part of the document or its PDF and is never frozen. **Where it runs today:** on its own Worker
   `legitforge-agreements` (`agreements.wrangler.jsonc`; `worker.ts` serves only these routes there),
   because the site Worker in production predates this branch's pilot: web/README.md "Agreements app".
 

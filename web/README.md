@@ -133,6 +133,9 @@ page, admin section and API returns 404. It shares the site's D1 and R2.
   production by hand (`wrangler d1 execute legitforge --remote --file migrations/<file>`) and
   recorded in `d1_migrations`, so a later `migrations apply` runs 0025–0027 and skips them. Any
   further agreements migration goes the same way until the pilot is released.
+  `0030_agreements_edoc.sql` (signature photo, our seal, place of signing, payment request) was
+  applied like that on 1 Jan 2027, BEFORE the Worker built from this code was deployed, because
+  signing writes its columns. Keep that order: an older Worker keeps working with a newer table.
 - **Secrets on that Worker:** `ADMIN_EMAILS` (who may sign in to its admin) and its own random
   `ADMIN_SESSION_KEY` (`wrangler secret put … --config agreements.wrangler.jsonc`). The Team roster
   does not admit anyone there until migration 0027 is in production.

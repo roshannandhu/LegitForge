@@ -10,6 +10,48 @@ import Script from 'next/script';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const W = 600, H = 200, MAX = 19_000;
+const MAX_PHOTO = 150_000;                                // lib/agreements.ts MAX_IMAGE (that file is server-only)
+
+/** A photo of a signature or seal (the signer's, or ours in the admin). The browser shrinks it to a small JPEG, at most
+ *  800 x 400, and keeps it in a hidden field as a data URL: no upload step and no file store. The server checks it again
+ *  (lib/agreements.ts validImage). */
+export function PhotoInput({ name, initial = '', label, onChange }: { name: string; initial?: string; label: React.ReactNode; onChange?: (photo: string) => void }) {
+  const [photo, setPhoto] = useState(initial);
+  const [error, setError] = useState('');
+  const set = (v: string) => { setPhoto(v); onChange?.(v); };
+  async function pick(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';                                  // the same photo can be picked again after "Remove"
+    if (!file) return;
+    try {
+      const bmp = await createImageBitmap(file);
+      const k = Math.min(1, 800 / bmp.width, 400 / bmp.height);
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(bmp.width * k));
+      c.height = Math.max(1, Math.round(bmp.height * k));
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('no canvas');
+      ctx.fillStyle = 'white';                            // a see-through PNG would turn black as a JPEG
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(bmp, 0, 0, c.width, c.height);
+      let url = '';
+      for (const quality of [0.85, 0.6, 0.4]) { url = c.toDataURL('image/jpeg', quality); if (url.length <= MAX_PHOTO) break; }
+      if (!url.startsWith('data:image/jpeg') || url.length > MAX_PHOTO) throw new Error('too large');
+      setError('');
+      set(url);
+    } catch { setError('We could not use that photo. Please try another one (a JPEG or PNG picture).'); }
+  }
+  return (
+    <div className="agreement-photo">
+      <input type="hidden" name={name} value={photo} />
+      {/* eslint-disable-next-line @next/next/no-img-element -- a data URL the browser just made */}
+      {photo && <img src={photo} alt="The photo you added" />}
+      <label className="agreement-upload"><span>{label}</span><input type="file" accept="image/png,image/jpeg" onChange={pick} /></label>
+      {photo && <button type="button" className="agreement-link" onClick={() => set('')}>Remove the photo</button>}
+      {error && <p className="agreement-error" role="alert">{error}</p>}
+    </div>
+  );
+}
 
 /** The name and email inside a Google ID token, for display only (the server verifies the token itself). */
 function shown(jwt: string): { name: string; email: string } {
@@ -26,6 +68,7 @@ export function SignForm({ token, question, options, ml, google }: {
   google: { clientId: string; nonce: string; allowedEmail: string | null } | null;
 }) {
   const [d, setD] = useState('');
+  const [photo, setPhoto] = useState('');                 // a photo of the signature, instead of drawing one
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [credential, setCredential] = useState('');
@@ -77,9 +120,9 @@ export function SignForm({ token, question, options, ml, google }: {
     e.preventDefault();
     if (busy) return;
     if (google && !credential) { setError('Please sign in with Google first (step 1).'); return; }
-    if ((d.match(/[ML]/g) ?? []).length < 8) { setError('Please draw your signature in the box.'); return; }
-    const data = new FormData(e.currentTarget);
-    data.set('signature', d);
+    if (!photo && (d.match(/[ML]/g) ?? []).length < 8) { setError('Please draw your signature in the box, or add a photo of it.'); return; }
+    const data = new FormData(e.currentTarget);             // carries the photo, when there is one (PhotoInput's hidden field)
+    data.set('signature', photo ? '' : d);
     if (google) data.set('google', credential);
     setBusy(true);
     setError('');
@@ -134,14 +177,22 @@ export function SignForm({ token, question, options, ml, google }: {
         <input name="phone" type="tel" inputMode="tel" required minLength={8} maxLength={20} autoComplete="tel" /></label>
 
       <div className="agreement-field">
-        <div className="agreement-pad-row">
-          <span id="pad-label">Draw your signature with your finger {hint('വിരൽ കൊണ്ട് ഇവിടെ ഒപ്പിടുക')}</span>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setD(''); last.current = ''; }}>Clear</button>
-        </div>
-        <svg className="agreement-pad" viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby="pad-label"
-          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
-          <path d={d} />
-        </svg>
+        {!photo && (
+          <>
+            <div className="agreement-pad-row">
+              <span id="pad-label">Draw your signature with your finger {hint('വിരൽ കൊണ്ട് ഇവിടെ ഒപ്പിടുക')}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setD(''); last.current = ''; }}>Clear</button>
+            </div>
+            <svg className="agreement-pad" viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby="pad-label"
+              onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+              <path d={d} />
+            </svg>
+          </>
+        )}
+        <PhotoInput name="signature_image" onChange={(p) => { setPhoto(p); setError(''); }}
+          label={photo
+            ? <>Your signature photo. To change it, choose another: {hint('ഇതാണ് നിങ്ങളുടെ ഒപ്പിന്റെ ഫോട്ടോ. മാറ്റണമെങ്കിൽ മറ്റൊന്ന് തിരഞ്ഞെടുക്കുക')}</>
+            : <>Or add a photo of your signature or seal {hint('അല്ലെങ്കിൽ ഒപ്പിന്റെയോ സീലിന്റെയോ ഫോട്ടോ ചേർക്കുക')}</>} />
       </div>
 
       <label className="agreement-option agreement-consent">
@@ -151,7 +202,7 @@ export function SignForm({ token, question, options, ml, google }: {
 
       {error && <p className="agreement-error" role="alert">{error}</p>}
       <button type="submit" className="btn btn-primary" disabled={busy} aria-busy={busy}>{busy ? 'Saving your signature…' : 'Sign agreement'}</button>
-      <p className="agreement-note">With your signature we record the date and time, your IP address and your device{google ? ', and the Google account you signed in with' : ''}, as proof of signing. You can download a PDF copy straight after.</p>
+      <p className="agreement-note">With your signature we record the date and time, your IP address, the city it points to and your device{google ? ', and the Google account you signed in with' : ''}, as proof of signing. You can download a PDF copy straight after.</p>
     </form>
   );
 }

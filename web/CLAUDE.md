@@ -155,10 +155,19 @@ PLAN §1.6 (clean-UI rules) and §4.8 (three-viewport contract) are mandatory re
   `allowed_email`); the ID token is verified on the server with lib/admin/auth.ts verifyGoogleIdToken and the
   agreement's own nonce (lib/agreements.ts googleNonce), and the verified name/email/sub are stored with the signature.
   Never take the signer's Google identity from a form field.
+  E-document additions (migration 0030, 1 Jan 2027): the signer may add a photo of a signature or seal instead of
+  drawing (`signature_image`; signature_path is then ''), and we may print our own seal (`issuer_seal`, frozen at send
+  and hashed only when present, so older fingerprints still reproduce). Both are small JPEG data URLs the browser makes
+  (sign-form.tsx PhotoInput) and the server re-checks (validImage: PNG/JPEG first bytes, at most 150,000 characters);
+  they live in the row on purpose: no R2 object, no extra route, and the PDF render needs no second fetch. They only
+  ever reach an <img src>. `signer_place` is Cloudflare's city/region/country for the signer's IP (else cf-ipcountry).
+  The payment request (`pay_amount`, `pay_upi`; setPayment, upiLink) shows only on the signed copy's PAGE: it is
+  deliberately not frozen, not hashed, not printed and not in the PDF, so an admin sets or clears it at any time.
   LIVE on its own Worker, not on the site: `legitforge-agreements` (agreements.wrangler.jsonc, worker.ts
   AGREEMENTS_ONLY allow-list; README "Agreements app"), at https://legit-forge-agreement.pages.dev through its own
   Pages front door (cf-pages-agreements/). Never run `wrangler pages project create` inside web/: this wrangler
-  deploys the folder as a Worker instead (README). Production D1 has 0028 applied by hand while 0025–0027 are
+  deploys the folder as a Worker instead (README). Production D1 has 0028, 0029 and 0030 applied by hand (0030 on 1 Jan 2027,
+  before the Worker that signs with its columns was deployed: keep that order for any later one) while 0025–0027 are
   still pending: the site Worker in production is the 22 Oct build, and the pilot on this branch is NOT deployed.
   Never deploy wrangler.jsonc (the site) as a side effect of an Agreements change.
 

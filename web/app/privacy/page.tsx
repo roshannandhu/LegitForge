@@ -33,7 +33,7 @@ export default async function Privacy() {
         <li><strong>Site measurement:</strong> counts of WhatsApp-link clicks, service and project opens, and confirmed form submissions, with public service/project labels, time and country when available. These events contain no names, phone numbers, messages or raw IP addresses; we create no visitor profiles or analytics cookies.</li>
         <li><strong>Abuse prevention:</strong> short-lived keyed identifiers and submission receipts prevent repeated or excessive enquiries. Human verification is used when configured.</li>
         <li><strong>Administration:</strong> administrator email addresses and sign-in security records protect access to the private dashboard.</li>
-        <li><strong>Agreements you sign with us:</strong> when a client signs an agreement on the private link we send them, we keep the agreement, the name, designation and phone number they type, the option they mark, their drawn signature, the date and time, the IP address and device they signed from and, when the agreement asks them to sign in with Google first, the name and email address of that Google account, as proof of signing.</li>
+        <li><strong>Agreements you sign with us:</strong> when a client signs an agreement on the private link we send them, we keep the agreement, the name, designation and phone number they type, the option they mark, their drawn signature (or the photo of their signature or seal that they add instead), the date and time, the IP address and device they signed from, the city that IP address points to and, when the agreement asks them to sign in with Google first, the name and email address of that Google account, as proof of signing.</li>
       </ul>
 
       <h2>Who processes it</h2>
