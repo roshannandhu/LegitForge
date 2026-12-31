@@ -1,0 +1,96 @@
+/* A client's agreement (app/agreement/[token]) and its preview in the admin: a sheet of paper in both themes (.paper
+   re-declares the light tokens, app/globals.css). The same markup is the screen, the print view and the PDF. */
+html:not(.dark) body:has(.agreement)::before { display: none; }          /* no blueprint grid behind a document */
+.agreement { display: grid; gap: 24px; max-width: 880px; margin: 0 auto; padding: 24px 16px 96px; }
+@media (min-width: 768px) { .agreement { padding-top: 48px; } }
+.agreement-doc, .agreement-card {
+  border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--text); color-scheme: light;
+  font-family: var(--font-body), var(--font-ml), ui-sans-serif, system-ui, sans-serif;
+}
+.agreement-doc { padding: 24px 20px; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+@media (min-width: 768px) { .agreement-doc { padding: 48px 56px; } }
+
+.agreement-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.agreement-head p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+.agreement-mark { flex: none; width: 48px; height: 48px; }
+.agreement-from { flex: 1 1 160px; }
+.agreement-head .agreement-brand { color: var(--text); font-size: 18px; font-weight: 800; }
+.agreement-ref { text-align: right; }
+@media (max-width: 479px) { .agreement-ref { flex-basis: 100%; text-align: left; } }
+.agreement-title { margin: 0 0 8px; font-size: clamp(1.5rem, 1.3rem + 1vw, 2rem); font-weight: 800; line-height: 1.2; }
+.agreement-parties { margin: 0 0 24px; color: var(--text-muted); }
+.agreement-parties strong { color: var(--text); }
+
+.agreement-body h2, .agreement-choice h2 { margin: 24px 0 8px; font-size: 18px; font-weight: 700; line-height: 1.3; }
+.agreement-body p { margin: 0 0 12px; white-space: pre-line; }
+.agreement-ml { margin-top: 32px; padding-top: 8px; border-top: 1px solid var(--line); line-height: 1.8; }
+:is(.agreement-doc, .agreement-card) [lang="ml"] { font-family: var(--font-ml), var(--font-body), sans-serif; }
+
+.agreement-choice { margin-top: 32px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; }
+.agreement-choice h2 { margin-top: 0; }
+.agreement-choice ul { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.agreement-choice li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 12px; align-items: start; }
+.agreement-choice li[data-on] { font-weight: 700; }
+.agreement-box { display: grid; place-items: center; width: 24px; height: 24px; border: 2px solid var(--text); border-radius: 4px; }
+.agreement-box svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+/* while unsigned, the client marks the option in the form below; print and the PDF show the empty boxes */
+.agreement > .agreement-doc[data-status="sent"] .agreement-choice { display: none; }
+
+.agreement-signs { display: grid; gap: 24px; margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--line); }
+@media (min-width: 640px) { .agreement-signs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.agreement-signs h2 { margin: 0 0 8px; color: var(--text-muted); font-size: 13px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.agreement-signs p { margin: 0; color: var(--text-muted); font-size: 14px; }
+.agreement-signs .agreement-typed { color: var(--text); font-size: 18px; font-weight: 700; }
+.agreement-sig { display: block; width: 100%; max-width: 280px; height: auto; margin-bottom: 4px; border-bottom: 1px solid var(--text); }
+.agreement-sig path, .agreement-pad path { fill: none; stroke: var(--text); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+
+.agreement-audit { margin-top: 32px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; font-size: 13px; line-height: 1.5; }
+.agreement-audit h2 { margin: 0 0 8px; font-size: 14px; }
+.agreement-audit dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.agreement-audit dt { color: var(--text-muted); }
+.agreement-audit dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 479px) {
+  .agreement-audit dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .agreement-audit dd { margin-bottom: 8px; }
+}
+
+/* the signing form, and the "signed" card with the PDF button */
+.agreement-card { display: grid; gap: 20px; padding: 24px 20px; }
+@media (min-width: 768px) { .agreement-card { padding: 32px 56px; } }
+.agreement-card h2 { margin: 0; font-size: 20px; line-height: 1.3; }
+.agreement-card > p { margin: 0; }
+.agreement-done { border-color: var(--success); }
+.agreement-hint { display: block; color: var(--text-muted); font-size: 14px; font-weight: 400; line-height: 1.6; }
+.agreement-field { display: grid; gap: 8px; font-size: 15px; font-weight: 600; }
+.agreement-field input {
+  width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid var(--text-muted); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 16px; font-weight: 400;
+}
+.agreement-options { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.agreement-options legend { margin-bottom: 8px; padding: 0; font-size: 16px; font-weight: 700; }
+.agreement-option { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 12px; align-items: start; min-height: 48px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; }
+.agreement-option input { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+.agreement-option:has(input:checked) { border-color: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
+.agreement-pad-row { display: flex; align-items: end; justify-content: space-between; gap: 12px; }
+.agreement-pad { display: block; width: 100%; aspect-ratio: 3 / 1; border: 2px dashed var(--text-muted); border-radius: 12px; background: var(--bg); cursor: crosshair; touch-action: none; }
+.agreement-field > p { margin: 0; }
+.agreement-google { padding: 12px; border: 1px solid var(--success); border-radius: 12px; font-size: 15px; font-weight: 400; }
+.agreement-google.is-wrong { border-color: var(--danger); color: var(--danger); }
+.agreement-google-button { min-height: 44px; }
+.agreement-link { min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 4px; cursor: pointer; }
+.agreement-error { color: var(--danger); font-weight: 600; }
+.agreement-note { color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+.agreement-tools { display: flex; flex-wrap: wrap; gap: 12px; }
+.agreement-tools form { margin: 0; }
+
+@media print {
+  @page { size: A4; margin: 16mm 14mm; }
+  html, body { background: none; }
+  .agreement { display: block; max-width: none; padding: 0; }
+  .agreement > :not(.agreement-doc) { display: none; }
+  .agreement-doc { padding: 0; border: 0; border-radius: 0; font-size: 11pt; }
+  .agreement-body h2 { break-after: avoid; }
+  .agreement-signs, .agreement-choice, .agreement-audit { break-inside: avoid; }
+  .agreement-signs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .agreement > .agreement-doc[data-status="sent"] .agreement-choice { display: block; }
+}

@@ -2,7 +2,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ============================================================ tokens §4.1 */
-:root {
+/* .paper: a sheet that stays light inside the night theme too (a client's agreement, components/agreement) */
+:root, .paper {
   /* Tempered Steel, day (light): steel white, black ink; the accent is ink with a gold label, the
      mirror of the night theme's gold with a black label. Heat runs through the temper colours
      steel shows as it heats: straw, bronze, violet (2026-09-29 palette). */

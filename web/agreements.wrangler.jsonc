@@ -1,0 +1,39 @@
+/** The Agreements app on its own Worker (31 Dec 2026): Admin → Agreements and the client's signing page, until the
+ *  pilot release puts them on legitforge.pages.dev with the rest of the site.
+ *  Why separate: the live site (deployed 22 Oct) cannot take this branch without the whole undeployed pilot
+ *  (migrations 0025-0027, the Team sign-in rule, the bot's staff list). This Worker is the same build, but worker.ts
+ *  serves ONLY the agreement routes here (the AGREEMENTS_ONLY variable), so nothing else of the pilot is reachable.
+ *  It shares the site's D1 and R2 (its one table is `agreements`, migration 0028, applied by hand: README "Agreements app").
+ *  No crons and no bot binding: the site Worker keeps those.
+ *  Deploy: npx opennextjs-cloudflare build, then npx opennextjs-cloudflare deploy --config agreements.wrangler.jsonc */
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "legitforge-agreements",
+  "main": "worker.ts",
+  "keep_names": false,
+  "workers_dev": true,                          // its address: legitforge-agreements.<account subdomain>.workers.dev (also a Google sign-in origin: README)
+  "preview_urls": false,                        // no per-version addresses: an older upload must never be reachable beside the current one
+  "compatibility_date": "2026-09-25",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+  "services": [{ "binding": "WORKER_SELF_REFERENCE", "service": "legitforge-agreements" }],
+  "images": { "binding": "IMAGES" },
+  "browser": { "binding": "BROWSER" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "legitforge", "database_id": "24ac4e48-1dec-4e8f-a86b-f71a330c2b71" },
+    { "binding": "NEXT_TAG_CACHE_D1", "database_name": "legitforge", "database_id": "24ac4e48-1dec-4e8f-a86b-f71a330c2b71" }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA", "bucket_name": "legitforge-media" },
+    { "binding": "NEXT_INC_CACHE_R2_BUCKET", "bucket_name": "legitforge-next-cache" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "NEXT_CACHE_DO_QUEUE", "class_name": "DOQueueHandler" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DOQueueHandler"] }],
+  "vars": {
+    "SITE_URL": "https://legitforge.pages.dev",
+    "AGREEMENTS_ONLY": "1"
+  },
+  "observability": { "enabled": true }
+}

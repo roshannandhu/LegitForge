@@ -7,7 +7,7 @@ PLAN §1.6 (clean-UI rules) and §4.8 (three-viewport contract) are mandatory re
 ## Active Working Directives
 - **Working Directory**: Always work in the `web/` directory. All application code, tests, and configuration live in `web/`.
 - **Target Branch**: Always branch from and target `main-exh9xw`.
-- **Verification**: Run `npm run test:backend` (151 tests, including the WhatsApp bot's) and `npm run build` inside `web/`; review page markup directly or inspect generated static files since browser checks (`check.mjs`) require an active dev server.
+- **Verification**: Run `npm run test:backend` (442 tests on 31 Dec 2026, including the WhatsApp bot's) and `npm run build` inside `web/`; review page markup directly or inspect generated static files since browser checks (`check.mjs`) require an active dev server.
 
 ## Current owner decisions (7 October 2026)
 - WhatsApp enquiry bot (16 Oct 2026, owner's decisions; supersedes SETUP.md Part 2 §3–§9): a separate
@@ -134,6 +134,29 @@ PLAN §1.6 (clean-UI rules) and §4.8 (three-viewport contract) are mandatory re
   (components/company-context.tsx, provided by the root layout). Build links with waLink(company)
   and shownEmail(company) from lib/site.ts. SITE holds only fixed facts (name, url, hours):
   never add contact fields back to it.
+
+- Agreements (Admin → Agreements, 31 Dec 2026): lib/agreements.ts (plain D1 functions, tests/agreements.test.ts), D1
+  `agreements` (0028), app/admin/agreements, the client's page app/agreement/[token] (+ sign/ and pdf/ route handlers),
+  components/agreement (agreement-doc.tsx is the ONE renderer for the screen, print, the PDF and the admin preview).
+  The token is the only access: keep the page uncached (also the regex in cf-pages/_worker.js), noindex, no-referrer, and
+  out of the site chrome, chat and analytics (`bare` in components/layout/public-only.tsx). Sent text and signed rows are
+  frozen by database triggers: never add an edit path; a correction is "make void, write a new one". Text is rendered as
+  text (parseBody), the signature only as a server-checked M/L path: no dangerouslySetInnerHTML here. The PDF is
+  Cloudflare's headless Chrome printing the page (`env.BROWSER.quickAction('pdf')`, a POST so the front door never
+  retries it), kept in private R2 under agreements/; without it the page opens the browser's print dialog (?print=1).
+  `wrangler dev`'s local browser has no quickAction, so locally it is always the print dialog: check a real PDF in
+  production with "Download unsigned PDF" on a sent agreement. Don't import @cloudflare/puppeteer in that route (the
+  bundle takes a second copy, +112 KiB gzip).
+  Malayalam: Noto Sans Malayalam via next/font in agreement-doc.tsx only. The signer's raw IP address is kept on purpose
+  (signing evidence; the privacy page says so): the one exception to "no raw IPs".
+  Signer proof (owner, 31 Dec): by default the signer signs in with Google first (`require_google`, optional
+  `allowed_email`); the ID token is verified on the server with lib/admin/auth.ts verifyGoogleIdToken and the
+  agreement's own nonce (lib/agreements.ts googleNonce), and the verified name/email/sub are stored with the signature.
+  Never take the signer's Google identity from a form field.
+  LIVE on its own Worker, not on the site: `legitforge-agreements` (agreements.wrangler.jsonc, worker.ts
+  AGREEMENTS_ONLY allow-list; README "Agreements app"). Production D1 has 0028 applied by hand while 0025–0027 are
+  still pending: the site Worker in production is the 22 Oct build, and the pilot on this branch is NOT deployed.
+  Never deploy wrangler.jsonc (the site) as a side effect of an Agreements change.
 
 ## WhatsApp bot (bot/, Worker `legitforge-bot`)
 - Files: bot/worker.ts (webhook, client steps, team protocol, cron), bot/io.ts (WhatsApp, Supabase

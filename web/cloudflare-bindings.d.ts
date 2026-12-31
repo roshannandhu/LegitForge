@@ -7,6 +7,7 @@ type D1Database = import('@cloudflare/workers-types').D1Database;
 type R2Bucket = import('@cloudflare/workers-types').R2Bucket;
 type Fetcher = import('@cloudflare/workers-types').Fetcher;
 type ImagesBinding = import('@cloudflare/workers-types').ImagesBinding;
+type BrowserRun = import('@cloudflare/workers-types').BrowserRun;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the class type is loose on purpose
 type DurableObjectNamespace<T = unknown> = import('@cloudflare/workers-types').DurableObjectNamespace;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars

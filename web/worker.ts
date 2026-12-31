@@ -8,8 +8,21 @@ import { doctypeFirst } from './lib/doctype-first';
 import { deliverLeadAlerts } from './lib/server/lead-delivery';
 import { analyticsCutoff } from './lib/analytics';
 
+/** The Agreements app (agreements.wrangler.jsonc, variable AGREEMENTS_ONLY): this same build on its own Worker, where
+ *  ONLY these paths answer: a client's agreement (its page, sign and pdf), Admin → Agreements, and the admin's sign-in.
+ *  Every other page, admin section and API of this build is refused there, so nothing else of an undeployed release is
+ *  reachable through it. The site Worker (wrangler.jsonc) has no such variable and serves everything as before. */
+const AGREEMENTS_APP = /^\/(?:agreement\/[A-Za-z0-9_-]{43}(?:\/(?:sign|pdf))?|admin\/agreements(?:\/[0-9a-f-]{36})?|admin\/sign-in|api\/admin\/session|icon\.svg|_next\/.+)$/;
+const hidden = { 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' };
+
 export default {
   async fetch(request, env, ctx) {
+    if ((env as { AGREEMENTS_ONLY?: string }).AGREEMENTS_ONLY === '1') {
+      const url = new URL(request.url);
+      if (url.pathname === '/admin') return new Response(null, { status: 302, headers: { ...hidden, location: '/admin/agreements' } }) as never;
+      if (url.pathname === '/robots.txt') return new Response('User-agent: *\nDisallow: /\n', { headers: { ...hidden, 'content-type': 'text/plain' } }) as never;
+      if (!AGREEMENTS_APP.test(url.pathname)) return new Response('Not found', { status: 404, headers: hidden }) as never;
+    }
     // lib/doctype-first.ts: the quirks-mode fix (typed with the DOM Response; at run time it is this one)
     return doctypeFirst(await handler.fetch(request, env, ctx)) as never;
   },

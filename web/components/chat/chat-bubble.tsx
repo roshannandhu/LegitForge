@@ -8,6 +8,7 @@
 import { lazy, Suspense, useCallback, useRef, useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { useCompany } from '@/components/company-context';
+import { bare } from '@/components/layout/public-only';
 import { waLink } from '@/lib/site';
 
 const ON = process.env.NEXT_PUBLIC_WEB_CHAT === '1';
@@ -32,7 +33,7 @@ export function ChatBubble() {
   const [loaded, setLoaded] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => { setOpen(false); button.current?.focus(); }, []);   // back to the bubble, not the page's top
-  if (!ON || path.startsWith('/admin')) return null;
+  if (!ON || bare(path)) return null;
   return (
     <>
       <button ref={button} type="button" className="chat-bubble" aria-expanded={open} aria-controls="chat-panel"

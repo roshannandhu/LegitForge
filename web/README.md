@@ -116,6 +116,32 @@ only and checks admin rejection; no live customer data or test messages are crea
 the workflow passes it to the build) together with the `TURNSTILE_SECRET_KEY` secret, never one
 without the other: with only the secret, every form submission fails.
 
+### Agreements app (its own Worker, since 31 Dec 2026)
+
+Admin → Agreements and the client's signing page run on a separate Worker, `legitforge-agreements`
+(`agreements.wrangler.jsonc`), at **https://legitforge-agreements.roshannandhu1100.workers.dev**:
+`/admin` there for the team, `/agreement/<token>` for the client. Why: the live site Worker was last
+deployed on 22 Oct 2026, and this branch also holds the undeployed pilot (migrations 0025–0027, the
+Team sign-in rule, the bot's staff list), which Agreements must not drag into production. It is this
+same build, but `worker.ts` answers only the agreement routes there (`AGREEMENTS_ONLY`); every other
+page, admin section and API returns 404. It shares the site's D1 and R2.
+
+- **Database:** `migrations/0028_agreements.sql` was applied to production by hand
+  (`wrangler d1 execute legitforge --remote --file migrations/0028_agreements.sql`) and recorded in
+  `d1_migrations`, so a later `migrations apply` runs 0025–0027 and skips it.
+- **Secrets on that Worker:** `ADMIN_EMAILS` (who may sign in to its admin) and its own random
+  `ADMIN_SESSION_KEY` (`wrangler secret put … --config agreements.wrangler.jsonc`). The Team roster
+  does not admit anyone there until migration 0027 is in production.
+- **Google sign-in:** its address must be listed under Authorised JavaScript origins of the
+  "Legit Forge admin sign-in" client (Google Cloud project legitforge-admin), or neither the admin
+  nor a signer can sign in with Google there.
+- **Deploy:** `npx opennextjs-cloudflare build`, then
+  `npx wrangler deploy --config agreements.wrangler.jsonc` (plain wrangler: these routes are all
+  dynamic, so nothing needs to be put in the page cache). Confirm `wrangler whoami` first.
+- **When the pilot is released to legitforge.pages.dev:** Agreements comes with it (same code, same
+  table). Then delete this Worker, remove its address from the Google client, and resend any
+  unsigned links from the main address (signed ones keep working there under the same token).
+
 ## Database changes
 
 Never edit an applied migration. Add `migrations/000N_name.sql`, then run `npm run db:migrate:local`

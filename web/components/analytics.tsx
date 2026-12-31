@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react';
 import { usePathname } from 'next/navigation';
+import { bare } from '@/components/layout/public-only';
 
 const locate = (a: HTMLAnchorElement) => {
   if (a.closest('header')) return 'header';
@@ -27,7 +28,7 @@ function track(name: string, props: Record<string, string>) {
 export function Analytics() {
   const pathname = usePathname();
   useEffect(() => {
-    if (pathname.startsWith('/admin')) return;
+    if (bare(pathname)) return;
     const match = /^\/(services|work)\/([a-z0-9-]+)$/.exec(pathname);
     if (match) track(match[1] === 'services' ? 'service_open' : 'project_open', { slug: match[2] });
     const onClick = (event: MouseEvent) => {

@@ -7,8 +7,8 @@
  *  the visitor). So, at no CPU cost to the site Worker:
  *  - public pages are kept in this location's cache for a few minutes (uploaded images, whose
  *    addresses change when they do, for a day). The key carries the build id, so a deploy never
- *    serves pages that point at the previous build's files. Admin, API, signed-in requests and
- *    Next's in-app navigation data are never cached. Admin edits show within FRESH seconds.
+ *    serves pages that point at the previous build's files. Admin, API, agreements, signed-in requests
+ *    and Next's in-app navigation data are never cached. Admin edits show within FRESH seconds.
  *  - a read that fails or stalls (10 s) is tried once more; a warm Worker answers. If that fails
  *    too, the last good copy of the page (kept a day) is served instead of an error. Writes go once. */
 
@@ -20,7 +20,7 @@ const STALL = 10_000;
 
 const cacheable = (request, url) =>
   request.method === 'GET'
-  && !/^\/(admin|api)(\/|$)/.test(url.pathname)
+  && !/^\/(admin|api|agreement)(\/|$)/.test(url.pathname)   // agreement: a client's document at a secret address, different before and after signing
   && !url.searchParams.has('_rsc') && !request.headers.has('rsc') && !request.headers.has('next-router-prefetch')
   && !(request.headers.get('cookie') ?? '').includes('lf_admin');
 const storable = (response) => response.status === 200 && !response.headers.has('set-cookie')

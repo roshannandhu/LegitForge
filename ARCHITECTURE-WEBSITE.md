@@ -86,6 +86,22 @@ even when n8n is missing or fails.
   and private repos through a GitHub App), Team, Testimonials, Company, Access, and **WhatsApp**
   (dashboard and health, open questions, what the bot knows, settings, phrases). The WhatsApp
   pages read the bot only through the `BOT` binding: the website holds no Supabase key.
+- **Agreements** (`lib/agreements.ts`, D1 `agreements`, migration 0028): an admin writes a client
+  agreement (English, optional Malayalam, an optional choice the signer must mark), and Send freezes
+  the text, stores its SHA-256 and makes a secret link `/agreement/<43-character token>`. The client
+  opens it with no sign-in, marks the choice, types name and phone, draws a signature (an SVG path
+  of whole numbers, checked on the server) and signs: one atomic `UPDATE … WHERE status = 'sent'`.
+  The same page is then the signed copy, with the signing record (time, IP address, device, hash).
+  Database triggers refuse any change to a sent text or a signed row. **PDF**: `POST
+  /agreement/<token>/pdf` has Cloudflare's headless Chrome (the `BROWSER` binding, one
+  `quickAction('pdf')` call) print that same page, keeps it in private R2 (`agreements/<id>.pdf`),
+  and falls back to the browser's own print dialog (`?print=1`) when it cannot. The page is never
+  cached (also excluded in `cf-pages/_worker.js`), never indexed, sends no referrer, and has no site
+  chrome, chat or analytics (`components/layout/public-only.tsx` `bare`). By default the signer first
+  signs in with Google (optionally only one allowed account); the server verifies the ID token and
+  keeps the verified name and email with the signature. **Where it runs today:** on its own Worker
+  `legitforge-agreements` (`agreements.wrangler.jsonc`; `worker.ts` serves only these routes there),
+  because the site Worker in production predates this branch's pilot: web/README.md "Agreements app".
 
 ## 5. Deploy
 

@@ -33,7 +33,7 @@ export function shortName(name: string) {
 
 /** Top-level addresses no name may take: the app/ routes and the public/ folders.
  *  A new top-level route or folder belongs in this list too. */
-const RESERVED = new Set(['admin', 'api', 'blog', 'contact', 'media', 'og', 'privacy', 'services', 'team', 'terms',
+const RESERVED = new Set(['admin', 'agreement', 'api', 'blog', 'contact', 'media', 'og', 'privacy', 'services', 'team', 'terms',
   'work', 'fonts', 'hero', 'lanyard', 'icon', 'apple-icon', 'opengraph-image', 'twitter-image', 'llms', 'robots',
   'sitemap', 'next', 'cdn-cgi']);
 
