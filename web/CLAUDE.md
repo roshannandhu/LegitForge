@@ -154,7 +154,9 @@ PLAN §1.6 (clean-UI rules) and §4.8 (three-viewport contract) are mandatory re
   agreement's own nonce (lib/agreements.ts googleNonce), and the verified name/email/sub are stored with the signature.
   Never take the signer's Google identity from a form field.
   LIVE on its own Worker, not on the site: `legitforge-agreements` (agreements.wrangler.jsonc, worker.ts
-  AGREEMENTS_ONLY allow-list; README "Agreements app"). Production D1 has 0028 applied by hand while 0025–0027 are
+  AGREEMENTS_ONLY allow-list; README "Agreements app"), at https://legit-forge-agreement.pages.dev through its own
+  Pages front door (cf-pages-agreements/). Never run `wrangler pages project create` inside web/: this wrangler
+  deploys the folder as a Worker instead (README). Production D1 has 0028 applied by hand while 0025–0027 are
   still pending: the site Worker in production is the 22 Oct build, and the pilot on this branch is NOT deployed.
   Never deploy wrangler.jsonc (the site) as a side effect of an Agreements change.
 

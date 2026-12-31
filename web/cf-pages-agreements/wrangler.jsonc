@@ -1,0 +1,15 @@
+/** Pages project in front of the Agreements app: https://legit-forge-agreement.pages.dev (a brand-only address;
+ *  workers.dev always carries the account name). The same front door as the site's (cf-pages/_worker.js and
+ *  _routes.json, assembled by scripts/prepare-pages.mjs): the static files of the build, and everything else handed to
+ *  the Worker `legitforge-agreements` (../agreements.wrangler.jsonc), which answers only the agreement routes.
+ *  Deploy, after that Worker: `node scripts/prepare-pages.mjs` in web/, then from THIS folder
+ *  `npx wrangler pages deploy --branch main --commit-dirty=true` (Pages reads only a file named wrangler.jsonc).
+ *  The project was created once with `wrangler pages project create legit-forge-agreement --production-branch main --force`
+ *  run from an EMPTY folder: without --force this wrangler deploys the current folder as a Worker instead. */
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "legit-forge-agreement",
+  "pages_build_output_dir": "../.open-next/pages",
+  "compatibility_date": "2026-09-25",
+  "services": [{ "binding": "SITE", "service": "legitforge-agreements" }]
+}

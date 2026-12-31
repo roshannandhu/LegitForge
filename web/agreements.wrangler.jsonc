@@ -5,7 +5,9 @@
  *  serves ONLY the agreement routes here (the AGREEMENTS_ONLY variable), so nothing else of the pilot is reachable.
  *  It shares the site's D1 and R2 (its one table is `agreements`, migration 0028, applied by hand: README "Agreements app").
  *  No crons and no bot binding: the site Worker keeps those.
- *  Deploy: npx opennextjs-cloudflare build, then npx opennextjs-cloudflare deploy --config agreements.wrangler.jsonc */
+ *  Its public address is https://legit-forge-agreement.pages.dev: the Pages project in cf-pages-agreements/ forwards to it.
+ *  Deploy: npx opennextjs-cloudflare build, then npx wrangler deploy --config agreements.wrangler.jsonc, then the Pages
+ *  front door (cf-pages-agreements/wrangler.jsonc). */
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "legitforge-agreements",

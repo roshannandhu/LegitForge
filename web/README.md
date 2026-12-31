@@ -119,8 +119,11 @@ without the other: with only the secret, every form submission fails.
 ### Agreements app (its own Worker, since 31 Dec 2026)
 
 Admin → Agreements and the client's signing page run on a separate Worker, `legitforge-agreements`
-(`agreements.wrangler.jsonc`), at **https://legitforge-agreements.roshannandhu1100.workers.dev**:
-`/admin` there for the team, `/agreement/<token>` for the client. Why: the live site Worker was last
+(`agreements.wrangler.jsonc`), reached at **https://legit-forge-agreement.pages.dev** (the Pages
+project `legit-forge-agreement`, `cf-pages-agreements/`: the same front door as the site's, with its
+service binding pointing at this Worker) and also at its own
+https://legitforge-agreements.roshannandhu1100.workers.dev: `/admin` there for the team,
+`/agreement/<token>` for the client. Why: the live site Worker was last
 deployed on 22 Oct 2026, and this branch also holds the undeployed pilot (migrations 0025–0027, the
 Team sign-in rule, the bot's staff list), which Agreements must not drag into production. It is this
 same build, but `worker.ts` answers only the agreement routes there (`AGREEMENTS_ONLY`); every other
@@ -132,15 +135,22 @@ page, admin section and API returns 404. It shares the site's D1 and R2.
 - **Secrets on that Worker:** `ADMIN_EMAILS` (who may sign in to its admin) and its own random
   `ADMIN_SESSION_KEY` (`wrangler secret put … --config agreements.wrangler.jsonc`). The Team roster
   does not admit anyone there until migration 0027 is in production.
-- **Google sign-in:** its address must be listed under Authorised JavaScript origins of the
+- **Google sign-in:** each address must be listed under Authorised JavaScript origins of the
   "Legit Forge admin sign-in" client (Google Cloud project legitforge-admin), or neither the admin
   nor a signer can sign in with Google there.
 - **Deploy:** `npx opennextjs-cloudflare build`, then
   `npx wrangler deploy --config agreements.wrangler.jsonc` (plain wrangler: these routes are all
-  dynamic, so nothing needs to be put in the page cache). Confirm `wrangler whoami` first.
+  dynamic, so nothing needs to be put in the page cache), then the front door from the SAME build:
+  `node scripts/prepare-pages.mjs` and, inside `cf-pages-agreements/`,
+  `npx wrangler pages deploy --branch main --commit-dirty=true`. Confirm `wrangler whoami` first.
+- **Never run `wrangler pages project create` inside `web/`.** Wrangler 4.140 turns it into a Worker
+  deploy of the current folder: on 31 Dec it uploaded a copy of the site Worker, crons included,
+  under the new name (deleted minutes later; it had no secrets and no public address). A classic
+  Pages project is created with `--force`, from an empty folder.
 - **When the pilot is released to legitforge.pages.dev:** Agreements comes with it (same code, same
-  table). Then delete this Worker, remove its address from the Google client, and resend any
-  unsigned links from the main address (signed ones keep working there under the same token).
+  table). Then delete this Worker and its Pages project, remove their addresses from the Google
+  client, and resend any unsigned links from the main address (signed ones keep working there
+  under the same token).
 
 ## Database changes
 
