@@ -129,9 +129,10 @@ Team sign-in rule, the bot's staff list), which Agreements must not drag into pr
 same build, but `worker.ts` answers only the agreement routes there (`AGREEMENTS_ONLY`); every other
 page, admin section and API returns 404. It shares the site's D1 and R2.
 
-- **Database:** `migrations/0028_agreements.sql` was applied to production by hand
-  (`wrangler d1 execute legitforge --remote --file migrations/0028_agreements.sql`) and recorded in
-  `d1_migrations`, so a later `migrations apply` runs 0025–0027 and skips it.
+- **Database:** `migrations/0028_agreements.sql` and `0029_agreements_unvoid.sql` were applied to
+  production by hand (`wrangler d1 execute legitforge --remote --file migrations/<file>`) and
+  recorded in `d1_migrations`, so a later `migrations apply` runs 0025–0027 and skips them. Any
+  further agreements migration goes the same way until the pilot is released.
 - **Secrets on that Worker:** `ADMIN_EMAILS` (who may sign in to its admin) and its own random
   `ADMIN_SESSION_KEY` (`wrangler secret put … --config agreements.wrangler.jsonc`). The Team roster
   does not admit anyone there until migration 0027 is in production.

@@ -140,7 +140,9 @@ PLAN §1.6 (clean-UI rules) and §4.8 (three-viewport contract) are mandatory re
   components/agreement (agreement-doc.tsx is the ONE renderer for the screen, print, the PDF and the admin preview).
   The token is the only access: keep the page uncached (also the regex in cf-pages/_worker.js), noindex, no-referrer, and
   out of the site chrome, chat and analytics (`bare` in components/layout/public-only.tsx). Sent text and signed rows are
-  frozen by database triggers: never add an edit path; a correction is "make void, write a new one". Text is rendered as
+  frozen by database triggers: never add an edit path; a correction is "make void, write a new one". A void agreement can
+  be unvoided (0029: void → sent only, never carrying a signature); a signed one never changes. Our side names no person
+  unless the admin types one (owner, 31 Dec): with the field empty, the company's legal name is stored and shown. Text is rendered as
   text (parseBody), the signature only as a server-checked M/L path: no dangerouslySetInnerHTML here. The PDF is
   Cloudflare's headless Chrome printing the page (`env.BROWSER.quickAction('pdf')`, a POST so the front door never
   retries it), kept in private R2 under agreements/; without it the page opens the browser's print dialog (?print=1).

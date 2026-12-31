@@ -7,7 +7,7 @@ import { adminDb } from '@/lib/admin/db';
 import { getAgreement, istTime, type AgreementRow } from '@/lib/agreements';
 import { getCompany } from '@/lib/company';
 import { SITE } from '@/lib/site';
-import { deleteAgreementAction, saveAgreementAction, sendAgreementAction, voidAgreementAction } from '../actions';
+import { deleteAgreementAction, saveAgreementAction, sendAgreementAction, unvoidAgreementAction, voidAgreementAction } from '../actions';
 import { CopyLink } from '../../projects/github-add';
 import { ActionButton, ActionForm, ConfirmSubmit, Refresh, Submit } from '../../ui';
 
@@ -20,8 +20,8 @@ function Fields({ a }: { a: AgreementRow }) {
         <label className="field"><span>Client’s WhatsApp number <small>(for the share button; optional)</small></span><input name="client_phone" defaultValue={a.client_phone ?? ''} inputMode="tel" maxLength={24} placeholder="919876543210" /></label>
       </div>
       <div className="admin-grid">
-        <label className="field"><span>Signs for Legit Forge</span><input name="issuer_name" defaultValue={a.issuer_name ?? ''} maxLength={120} placeholder="Your full name" /></label>
-        <label className="field"><span>Their title <small>(optional)</small></span><input name="issuer_title" defaultValue={a.issuer_title ?? ''} maxLength={120} placeholder="Partner" /></label>
+        <label className="field"><span>Person who signs for Legit Forge <small>(optional: leave empty and the document names only the company)</small></span><input name="issuer_name" defaultValue={a.issuer_name ?? ''} maxLength={120} /></label>
+        <label className="field"><span>Their title <small>(optional)</small></span><input name="issuer_title" defaultValue={a.issuer_title ?? ''} maxLength={120} /></label>
       </div>
       <label className="field"><span>The agreement, in English <small>(a line starting with ## is a heading; replace every [bracketed] part)</small></span>
         <textarea name="body" defaultValue={a.body} required maxLength={40_000} /></label>
@@ -115,8 +115,11 @@ export default async function AdminAgreement({ params }: { params: Promise<{ id:
       {a.status === 'void' && (
         <section className="admin-section" aria-labelledby="ag-void">
           <h2 id="ag-void" className="type-h3">Void</h2>
-          <p className="admin-lead">This agreement was sent and then made void before anyone signed it. Its link no longer works.</p>
-          <form action={deleteAgreementAction.bind(null, a.id)}><ConfirmSubmit message="Delete this void agreement? This can't be undone.">Delete</ConfirmSubmit></form>
+          <p className="admin-lead">This agreement was sent and then made void before anyone signed it. Its link does not work now. Unvoid makes the same link work again, with the same text.</p>
+          <div className="admin-actions">
+            <form action={unvoidAgreementAction.bind(null, a.id)}><Submit className="btn btn-primary" pending="…">Unvoid: make the link work again</Submit></form>
+            <form action={deleteAgreementAction.bind(null, a.id)}><ConfirmSubmit message="Delete this void agreement? This can't be undone.">Delete</ConfirmSubmit></form>
+          </div>
         </section>
       )}
 

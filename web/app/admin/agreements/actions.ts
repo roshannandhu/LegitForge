@@ -9,7 +9,7 @@ import { auditAdmin } from '@/lib/admin/audit';
 import { adminDb } from '@/lib/admin/db';
 import { getCompany } from '@/lib/company';
 import { SITE } from '@/lib/site';
-import { createAgreement, deleteAgreement, getAgreement, sendAgreement, TEMPLATE, updateDraft, voidAgreement, type AgreementInput } from '@/lib/agreements';
+import { createAgreement, deleteAgreement, getAgreement, sendAgreement, TEMPLATE, unvoidAgreement, updateDraft, voidAgreement, type AgreementInput } from '@/lib/agreements';
 import type { FormState } from '../actions';
 
 const str = (f: FormData, k: string, max: number) => String(f.get(k) ?? '').trim().slice(0, max);
@@ -54,7 +54,7 @@ export async function sendAgreementAction(id: string): Promise<FormState> {
   const db = await adminDb();
   const a = await getAgreement(db, id);
   if (!a || a.status !== 'draft') return { error: 'Only a draft can be sent.' };
-  if (!a.client_name || !a.issuer_name) return { error: 'Add the client’s name and who signs for Legit Forge, save, then send.' };
+  if (!a.client_name) return { error: 'Add the client’s name, save, then send.' };
   if (/\[[^\]\n]{1,300}\]/.test([a.title, a.body, a.body_ml, a.choice_question, a.choice_options].join('\n'))) {
     return { error: 'A [bracketed] part is still to be filled in. Replace it, save, then send.' };
   }
@@ -70,6 +70,13 @@ export async function sendAgreementAction(id: string): Promise<FormState> {
 export async function voidAgreementAction(id: string) {
   const who = await requireAdmin();
   if (await voidAgreement(await adminDb(), id)) await auditAdmin(who, 'agreement_voided', id);
+  shown(id);
+}
+
+/** Void → sent again: the same link works as before. */
+export async function unvoidAgreementAction(id: string) {
+  const who = await requireAdmin();
+  if (await unvoidAgreement(await adminDb(), id)) await auditAdmin(who, 'agreement_unvoided', id);
   shown(id);
 }
 

@@ -65,7 +65,8 @@ export function AgreementDoc({ a, company }: { a: AgreementRow; company?: Issuer
       <section className="agreement-signs">
         <div>
           <h2>For {issuer.legalName}</h2>
-          <p className="agreement-typed">{a.issuer_name || 'Name to be added'}</p>
+          {/* a person is named only when the admin chose to; otherwise the company signs under its own name */}
+          <p className="agreement-typed">{a.issuer_name && a.issuer_name !== issuer.legalName ? a.issuer_name : issuer.legalName}</p>
           {a.issuer_title && <p>{a.issuer_title}</p>}
           <p>{a.sent_at ? `Signed electronically on ${istTime(a.sent_at)}` : 'Signs when this agreement is sent'}</p>
         </div>

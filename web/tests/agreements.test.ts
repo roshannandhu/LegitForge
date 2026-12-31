@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import {
   admitPdfRender, agreementHash, createAgreement, deleteAgreement, getAgreement, getByToken, googleNonce, handleSign, markViewed, optionsOf, parseBody,
-  PDF_RENDERS_PER_HOUR, sendAgreement, signAgreement, updateDraft, validSignature, voidAgreement, type AgreementInput, type GoogleIdentity,
+  PDF_RENDERS_PER_HOUR, sendAgreement, signAgreement, unvoidAgreement, updateDraft, validSignature, voidAgreement, type AgreementInput, type GoogleIdentity,
 } from '../lib/agreements';
 import { businessDb } from './business-db';
 
@@ -57,14 +57,37 @@ test('sending freezes the text and stores the SHA-256 of exactly what was sent',
   assert.equal(await sendAgreement(db, id, ISSUER, NOW), null, 'it is sent once');
 });
 
-test('an agreement with no signatory for our side is not sent; a draft can be edited and deleted', async (t) => {
+test('with no person named, our side signs as the company; a draft can be edited and deleted', async (t) => {
   const db = await businessDb(t);
-  const id = await createAgreement(db, input({ issuer_name: null }), 'admin@example.test');
-  assert.equal(await sendAgreement(db, id, ISSUER, NOW), null);
-  assert.equal(await updateDraft(db, id, input({ title: 'Renamed' })), true);
+  const id = await createAgreement(db, input({ issuer_name: null, issuer_title: null }), 'admin@example.test');
+  assert.equal(await updateDraft(db, id, input({ title: 'Renamed', issuer_name: null, issuer_title: null })), true);
   assert.equal((await getAgreement(db, id))?.title, 'Renamed');
-  assert.equal(await deleteAgreement(db, id), true);
-  assert.equal(await getAgreement(db, id), null);
+  assert.equal(await sendAgreement(db, id, '{"city":"Calicut"}', NOW), null, 'no person and no company name: nobody to sign for our side');
+  assert.ok(await sendAgreement(db, id, ISSUER, NOW));
+  const a = (await getAgreement(db, id))!;
+  assert.equal(a.issuer_name, 'Legit Forge', 'the company name, no person');
+  assert.equal(a.body_sha256, await agreementHash(a), 'and the fingerprint covers exactly that');
+  const draft = await createAgreement(db, input(), 'admin@example.test');
+  assert.equal(await deleteAgreement(db, draft), true);
+  assert.equal(await getAgreement(db, draft), null);
+});
+
+test('unvoid: a void agreement goes live again on the same link and can be signed; a signed one never changes', async (t) => {
+  const { db, id, token } = await sent(t);
+  assert.equal(await unvoidAgreement(db, id), false, 'only a void agreement can be unvoided');
+  assert.equal(await voidAgreement(db, id), true);
+  assert.equal(await getByToken(db, token), null);
+  await assert.rejects(db.prepare("UPDATE agreements SET status = 'signed', signed_at = 'x', signer_name = 'x', signature_path = 'x' WHERE id = ?").bind(id).run(),
+    /cannot be changed/, 'void never jumps straight to signed');
+  await assert.rejects(db.prepare("UPDATE agreements SET status = 'sent', signer_name = 'Forged' WHERE id = ?").bind(id).run(), /cannot be changed/, 'nor comes back carrying a signature');
+  await assert.rejects(db.prepare("UPDATE agreements SET body = 'Changed' WHERE id = ?").bind(id).run(), /cannot be changed/, 'and its text stays frozen');
+  assert.equal(await unvoidAgreement(db, id), true);
+  const back = (await getByToken(db, token))!;
+  assert.deepEqual([back.status, back.token, back.signer_name], ['sent', token, null], 'the same link, unsigned');
+  assert.equal((await signAgreement(db, token, signer(), NOW)).ok, true);
+  assert.equal(await unvoidAgreement(db, id), false);
+  assert.equal(await voidAgreement(db, id), false, 'a signed agreement is never made void');
+  await assert.rejects(db.prepare("UPDATE agreements SET status = 'sent' WHERE id = ?").bind(id).run(), /cannot be changed/);
 });
 
 test('signing works once, needs a marked option, and then nothing about it can change', async (t) => {

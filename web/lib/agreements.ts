@@ -126,21 +126,30 @@ export async function deleteAgreement(db: D1Database, id: string): Promise<boole
 }
 
 /** Draft → sent: freezes the text with `issuer` (the company's details today, as JSON) and returns the link's token; null when it
- *  is not a draft, has no signatory for our side, or changed while it was being sent (the hash must be of the stored text). */
+ *  is not a draft or changed while it was being sent (the hash must be of the stored text). With no person named, our side
+ *  signs as the company (its legal name is stored as issuer_name). */
 export async function sendAgreement(db: D1Database, id: string, issuer: string, now = Date.now()): Promise<string | null> {
   const a = await getAgreement(db, id);
-  if (!a || a.status !== 'draft' || !a.issuer_name) return null;
+  if (!a || a.status !== 'draft') return null;
+  // no person named for our side (the owner's call): the company itself signs, under its own name
+  const name = a.issuer_name?.trim() || issuerOf({ issuer_json: issuer })?.legalName;
+  if (!name) return null;
   const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const hash = await agreementHash({ ...a, issuer_json: issuer });
-  const r = await db.prepare(`UPDATE agreements SET status = 'sent', token = ?, issuer_json = ?, body_sha256 = ?, sent_at = ?
+  const hash = await agreementHash({ ...a, issuer_name: name, issuer_json: issuer });
+  const r = await db.prepare(`UPDATE agreements SET status = 'sent', token = ?, issuer_name = ?, issuer_json = ?, body_sha256 = ?, sent_at = ?
       WHERE id = ? AND status = 'draft' AND ${TEXT.map((k) => `COALESCE(${k}, '') = ?`).join(' AND ')}`)
-    .bind(token, issuer, hash, iso(now), id, ...TEXT.map((k) => a[k] ?? '')).run();
+    .bind(token, name, issuer, hash, iso(now), id, ...TEXT.map((k) => a[k] ?? '')).run();
   return r.meta.changes === 1 ? token : null;
 }
 
 /** Sent → void: the link stops working. A signed agreement is never made void (the client would lose their copy). */
 export async function voidAgreement(db: D1Database, id: string): Promise<boolean> {
   return (await db.prepare("UPDATE agreements SET status = 'void' WHERE id = ? AND status = 'sent'").bind(id).run()).meta.changes === 1;
+}
+
+/** Void → sent again (migration 0029): the same link works as before and can be signed. Nothing else about it changes. */
+export async function unvoidAgreement(db: D1Database, id: string): Promise<boolean> {
+  return (await db.prepare("UPDATE agreements SET status = 'sent' WHERE id = ? AND status = 'void'").bind(id).run()).meta.changes === 1;
 }
 
 export async function listAgreements(db: D1Database): Promise<AgreementRow[]> {
